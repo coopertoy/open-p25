@@ -2,11 +2,15 @@
 
 You are updating an existing, working deployment of Open-P25, a self-hosted SDRTrunk scanner and recall app, on my Unraid server. Work carefully and explain each step before you run it. Show me the exact output of anything that fails.
 
-## Environment (fill in before running)
-- Unraid server IP: `<UNRAID_IP>`
-- How you reach it: `<e.g. SSH as root@<UNRAID_IP>, or the Unraid web terminal>`
-- Machine running SDRTrunk: `<SDRTRUNK_MACHINE_IP>`
-- Whisper (wyoming-faster-whisper) address: `<WHISPER_IP>:10300`
+## Environment
+- Unraid server IP: `192.168.1.182`
+- How you reach it: the **Unraid web terminal**. Open `http://192.168.1.182` in the browser and click the terminal icon (`>_`) in the top bar. You are root there.
+  - Run one command (or a short `&&` chain) at a time and read the output before the next one.
+  - Never run anything that waits for input or runs forever in the foreground (for example `docker logs -f`). Use `--tail` instead.
+  - The terminal can close or time out. Before a long build, start it in the background with its output going to a log file, for example `nohup docker build ... > /tmp/op25-build.log 2>&1 &`, then check the log with `tail -n 20 /tmp/op25-build.log`.
+- SDRTrunk runs on the **same machine**: `192.168.1.182`
+- Whisper (wyoming-faster-whisper) runs on the same machine, port `10300`, so its address is `tcp://192.168.1.182:10300`
+- Open-P25 web port: find it in step 1. It is normally `8000`. Wherever this prompt says `<port>`, use that number.
 - Source code: https://github.com/coopertoy/open-p25 (public, branch `main`)
 
 ## Ground rules
@@ -47,7 +51,9 @@ You are updating an existing, working deployment of Open-P25, a self-hosted SDRT
 ### 3. Update the code and build
 - `cd <source dir> && git fetch origin && git checkout main && git pull --ff-only`. If there are local changes, stop and show them to me. Do not discard them.
 - Confirm that `git log --oneline -3` includes "Fix SDRTrunk uploads, add Wyoming Whisper…".
-- Build: `docker build -t open-p25:0.2.0 -t open-p25:latest .`. Report the last lines of the build output.
+- Build in the background (it takes several minutes, and the web terminal may time out):
+  `nohup docker build -t open-p25:0.2.0 -t open-p25:latest . > /tmp/op25-build.log 2>&1 &`
+  Then repeat `tail -n 15 /tmp/op25-build.log` until it ends with "naming to ... open-p25" (success) or an error. Report the last lines.
 - Check the image:
   - `docker run --rm --entrypoint ffmpeg open-p25:0.2.0 -version | head -1`
   - `docker run --rm --entrypoint ffprobe open-p25:0.2.0 -version | head -1`
@@ -66,8 +72,9 @@ You are updating an existing, working deployment of Open-P25, a self-hosted SDRT
 - Stop the new container. If the database changed, restore the `pre-0.2.0` copy. Recreate the container from `open-p25:0.1.0-rollback`. Report what failed.
 
 ### 7. Test direct SDRTrunk uploads (keep the proxy)
+- SDRTrunk runs on the same Unraid machine. If it runs in a Docker container, note its network mode: `host`, `bridge` or `br0`. The direct URL below uses the server's LAN address and the published port, and that works from all three. If an **Allowed source addresses** list is set under Admin → Integrations → SDRTrunk, check that the address Open-P25 records for SDRTrunk uploads (the "Last source" field) is in that list.
 - Guide me in SDRTrunk to add a **second** Rdio Scanner stream named `Open-P25 direct`:
-  - URL: `http://<UNRAID_IP>:<port>/api/call-upload`
+  - URL: `http://192.168.1.182:<port>/api/call-upload`
   - API key and System ID: the same as the existing stream
   - Assign it to **one** busy talkgroup alias only.
 - Click Test. It should pass, but that proves only the address and API key.
@@ -84,10 +91,10 @@ You are updating an existing, working deployment of Open-P25, a self-hosted SDRT
 - After that, propose stopping (not deleting) `open-p25-upload-proxy`, and wait for my approval.
 
 ### 8. Connect Whisper (Wyoming)
-- Check that the Open-P25 container can reach the Whisper service: `docker exec open-p25 python -c "import socket; socket.create_connection(('<WHISPER_IP>',10300),5); print('ok')"`.
+- Whisper runs on the same Unraid machine. Check that the Open-P25 container can reach it on the LAN address. Use the LAN address, not `localhost`: inside a container, `localhost` means the container itself. `docker exec open-p25 python -c "import socket; socket.create_connection(('192.168.1.182',10300),5); print('ok')"`.
 - Guide me through **Admin → Integrations → Whisper transcription**:
   - Service API: **Wyoming protocol**
-  - Address: `tcp://<WHISPER_IP>:10300`
+  - Address: `tcp://192.168.1.182:10300`
   - Language: `en`
   - Leave the prompt empty, because Wyoming ignores it.
   - Click **Test connection**. It should list the models.
@@ -106,7 +113,7 @@ You are updating an existing, working deployment of Open-P25, a self-hosted SDRT
 ### 10. Final checks
 - Admin → Diagnostics → **Run checks again**. Report each row.
 - Check that scanner live audio plays in a browser, on desktop and on a phone.
-- If Cloudflare Tunnel is used, check that `https://<hostname>` loads and live audio works.
+- If Cloudflare Tunnel is used (check for a cloudflared container in step 1, and ask me for the public hostname), check that the public `https://` address loads and live audio works.
 - Confirm the backup destination and that a backup ran. Remind me that backups do not include audio files.
 
 ## Final report
