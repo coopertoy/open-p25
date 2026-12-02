@@ -107,8 +107,9 @@ def _validate(key: str, value: Any) -> Any:
             ZoneInfo(value)
         except Exception:  # noqa: BLE001
             raise HTTPException(400, "Unknown time zone (use an IANA name such as America/Chicago)") from None
-    if key in ("whisper.base_url",) and value and not value.startswith(("http://", "https://")):
-        raise HTTPException(400, "Whisper URL must start with http:// or https://")
+    if key in ("whisper.base_url",) and value and not value.startswith(("http://", "https://", "tcp://", "wyoming://")):
+        raise HTTPException(
+            400, "Whisper address must start with http:// or https:// (or tcp://host:port for a Wyoming service)")
     if key in ("storage.recordings_dir", "backup.destination") and value:
         p = Path(value)
         if not p.is_absolute():
@@ -121,7 +122,7 @@ def _validate(key: str, value: Any) -> Any:
             raise HTTPException(400, f"Cannot create recordings directory: {exc}") from None
         if not os.access(p, os.W_OK):
             raise HTTPException(400, "Recordings directory is not writable")
-    if key in ("whisper.api_type",) and value not in ("openai", "asr_webservice"):
+    if key in ("whisper.api_type",) and value not in ("openai", "asr_webservice", "wyoming"):
         raise HTTPException(400, "Unsupported Whisper API type")
     if key == "whisper.task" and value not in ("transcribe", "translate"):
         raise HTTPException(400, "Task must be transcribe or translate")
@@ -153,6 +154,8 @@ def put_settings(body: SettingsIn, request: Request, admin: AdminUser, db: DB) -
         )
     db.commit()
     if any(k.startswith("whisper.") for k in changed):
+        transcription.status.paused_until = None  # new settings: try again right away
+        transcription.status.outage_failures = 0
         transcription.wake()
     return {"changed": sorted(changed)}
 
@@ -164,6 +167,12 @@ def sdrtrunk_status() -> dict:
     now = utcnow()
     if not settings_store.get("sdrtrunk.enabled"):
         state, msg = "disabled", "Ingestion is disabled."
+    elif s.accepted == 0 and s.rejected_no_talkgroup:
+        state, msg = "failing", (
+            f"{s.rejected_no_talkgroup} upload(s) arrived without call data and were rejected; no calls stored yet. "
+            "Connection tests can still pass. See the event log for details.")
+    elif s.last_test_result and s.last_test_result != "ok" and (not s.last_call_at or s.last_test_at > s.last_call_at):
+        state, msg = "failing", f"Last SDRTrunk connection test was {s.last_test_result}"
     elif s.last_call_at is None and s.last_test_at is None:
         state, msg = "waiting", "No calls received since Open-P25 started."
     elif s.last_call_at and now - s.last_call_at <= timedelta(minutes=stale):
@@ -181,6 +190,11 @@ def sdrtrunk_status() -> dict:
         "errors": s.errors,
         "last_call_at": serializers.iso(s.last_call_at),
         "last_test_at": serializers.iso(s.last_test_at),
+        "tests": s.tests,
+        "last_test_result": s.last_test_result,
+        "rejected_no_talkgroup": s.rejected_no_talkgroup,
+        "last_rejection": s.last_rejection,
+        "last_rejection_at": serializers.iso(s.last_rejection_at),
         "last_error": s.last_error,
         "last_error_at": serializers.iso(s.last_error_at),
         "last_source": s.last_source,
@@ -198,7 +212,8 @@ def get_sdrtrunk(admin: AdminUser, db: DB, request: Request) -> dict:
         **sdrtrunk_status(),
         "upload_url": f"{base}/api/call-upload",
         "events": [
-            {"ts": serializers.iso(e.ts), "level": e.level, "message": e.message, "source": e.source}
+            {"ts": serializers.iso(e.ts), "level": e.level, "message": e.message, "source": e.source,
+             "details": e.details}
             for e in events
         ],
     }
@@ -213,6 +228,10 @@ def whisper_status() -> dict:
         "last_error_at": serializers.iso(s.last_error_at),
         "running": s.running,
         "queue": transcription.queue_counts(),
+        "paused_until": serializers.iso(s.paused_until),
+        "outage_failures": s.outage_failures,
+        "unsupported_options": transcription.unsupported_configured(settings_store.get_many("whisper.")),
+        "supported_options": {k: sorted(v) for k, v in transcription.SUPPORTED_OPTIONS.items()},
     }
 
 
@@ -651,8 +670,12 @@ async def diagnostics(request: Request, admin: AdminUser, db: DB) -> dict:
     # sdrtrunk
     sd = sdrtrunk_status()
     add("SDRTrunk ingestion", {"receiving": True, "idle": None, "waiting": None, "tested": None}.get(sd["state"], False),
-        f"{sd['message']} Accepted {sd['accepted']}, duplicates {sd['duplicates']}, rejected {sd['rejected']}, "
-        f"errors {sd['errors']}." + (f" Last error: {sd['last_error']}" if sd["last_error"] else ""),
+        f"{sd['message']} Since start-up: {sd['accepted']} calls stored, {sd['duplicates']} duplicates, "
+        f"{sd['rejected']} rejected, {sd['errors']} storage errors; {sd['tests']} connection tests"
+        + (f" (last: {sd['last_test_result']})" if sd["last_test_result"] else "") + "."
+        + (f" Last rejection: {sd['last_rejection']}." if sd["last_rejection"] else "")
+        + (f" Last error: {sd['last_error']}" if sd["last_error"] else ""),
+        "A passing connection test alone does not prove calls arrive: check that 'calls stored' increases. "
         "In SDRTrunk, open Streaming, add an 'Rdio Scanner' stream whose URL is this server's /api/call-upload, "
         "set the API key to match Open-P25 (if one is configured), and assign the stream to your aliases. "
         "Use SDRTrunk's test button: Open-P25 records a successful test.")

@@ -4,6 +4,14 @@ Supported server APIs:
   * openai        - OpenAI-compatible /v1/audio/transcriptions (faster-whisper-server /
                     speaches, LocalAI, whisper.cpp server with --inference-path, OpenAI)
   * asr_webservice - onerahmet/openai-whisper-asr-webservice  POST /asr
+  * wyoming       - Wyoming protocol over TCP (wyoming-faster-whisper, the Home
+                    Assistant Whisper container, usually port 10300)
+
+Failure accounting: a service outage (connection refused, timeout, HTTP 5xx)
+never uses up a recording's attempts. The job stays queued in place and the
+worker pauses globally with exponential back-off, probing the service with one
+job at a time until it answers. Only failures specific to a recording (the
+service rejected it, the audio cannot be decoded) count toward max_attempts.
 
 Audio is read from the original file; nothing is written back to it.
 """
@@ -22,7 +30,7 @@ from sqlalchemy import func, select, update
 from .. import settings_store
 from ..db import session_scope, utcnow
 from ..models import Transcript, TranscriptionJob, Transmission
-from . import search
+from . import search, wyoming
 
 log = logging.getLogger("open_p25.whisper")
 
@@ -43,6 +51,8 @@ class WhisperStatus:
     last_error_at: datetime | None = None
     running: int = 0
     unsupported_options: list[str] = field(default_factory=list)
+    outage_failures: int = 0  # consecutive outage probes that failed
+    paused_until: datetime | None = None
 
 
 status = WhisperStatus()
@@ -72,6 +82,50 @@ def _headers(cfg: dict[str, Any]) -> dict[str, str]:
     return {"Authorization": f"Bearer {cfg['whisper.api_key']}"} if cfg.get("whisper.api_key") else {}
 
 
+# Which admin options each backend actually honours. Anything else is not sent.
+SUPPORTED_OPTIONS: dict[str, set[str]] = {
+    "openai": {"model", "language", "task", "prompt", "temperature", "extra_options", "api_key"},
+    "asr_webservice": {"language", "task", "prompt", "extra_options", "api_key"},
+    "wyoming": {"model", "language"},
+}
+OPTION_LABELS = {
+    "model": "Model", "language": "Language", "task": "Task (translate)", "prompt": "Initial prompt / vocabulary",
+    "temperature": "Temperature", "extra_options": "Extra options", "api_key": "API key",
+}
+
+
+def unsupported_configured(cfg: dict[str, Any]) -> list[str]:
+    """Options the admin set that the selected backend ignores."""
+    supported = SUPPORTED_OPTIONS.get(cfg.get("whisper.api_type") or "openai", set())
+    set_now = {
+        "model": bool(cfg.get("whisper.model")),
+        "language": bool(cfg.get("whisper.language")),
+        "task": (cfg.get("whisper.task") or "transcribe") != "transcribe",
+        "prompt": bool(cfg.get("whisper.prompt")),
+        "temperature": cfg.get("whisper.temperature") is not None,
+        "extra_options": bool(cfg.get("whisper.extra_options")),
+        "api_key": bool(cfg.get("whisper.api_key")),
+    }
+    return [OPTION_LABELS[k] for k, on in set_now.items() if on and k not in supported]
+
+
+def _transcribe_wyoming(path: Path, cfg: dict[str, Any], timeout: float) -> tuple[str, str | None, str | None]:
+    try:
+        pcm = wyoming.decode_pcm(path, timeout=timeout)
+    except wyoming.WyomingError as exc:
+        raise PermanentFailure(str(exc)) from exc
+    try:
+        text, lang = wyoming.transcribe(
+            cfg["whisper.base_url"], pcm, language=cfg.get("whisper.language") or None,
+            model=cfg.get("whisper.model") or None, timeout=timeout,
+        )
+    except wyoming.WyomingUnavailable as exc:
+        raise TemporaryFailure(f"Whisper service unreachable: {exc}") from exc
+    except wyoming.WyomingError as exc:
+        raise PermanentFailure(str(exc)) from exc
+    return text, cfg.get("whisper.model") or None, lang
+
+
 def transcribe_file(path: Path, content_type: str, cfg: dict[str, Any] | None = None) -> tuple[str, str | None, str | None]:
     """Return (text, model, language)."""
     cfg = cfg or _cfg()
@@ -80,6 +134,10 @@ def transcribe_file(path: Path, content_type: str, cfg: dict[str, Any] | None = 
         raise TemporaryFailure("Whisper service URL is not configured")
     timeout = float(cfg.get("whisper.timeout_seconds") or 120)
     extra = cfg.get("whisper.extra_options") or {}
+    if not path.is_file():
+        raise PermanentFailure(f"original audio missing: {path}")
+    if cfg["whisper.api_type"] == "wyoming":
+        return _transcribe_wyoming(path, cfg, timeout)
     try:
         data = path.read_bytes()
     except OSError as exc:
@@ -132,7 +190,21 @@ def test_connection(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     base = _base(cfg.get("whisper.base_url") or "")
     if not base:
         return {"ok": False, "message": "No Whisper service URL configured."}
-    notes: list[str] = []
+    notes: list[str] = [f"Not used by this service type: {', '.join(u)}." for u in [unsupported_configured(cfg)] if u]
+    if cfg["whisper.api_type"] == "wyoming":
+        try:
+            info = wyoming.describe(base)
+        except (ValueError, wyoming.WyomingUnavailable, wyoming.WyomingError) as exc:
+            return {"ok": False, "message": f"Could not reach Wyoming service at {base}: {exc}"}
+        models, langs = wyoming.asr_summary(info)
+        if not (info.get("asr") or []):
+            return {"ok": False, "message": "The Wyoming service answered but offers no speech-to-text program.",
+                    "models": [], "notes": notes}
+        if cfg.get("whisper.model") and models and cfg["whisper.model"] not in models:
+            notes.append(f"Configured model '{cfg['whisper.model']}' is not offered; the service uses its loaded model.")
+        if cfg.get("whisper.language") and langs and cfg["whisper.language"] not in langs:
+            notes.append(f"Language '{cfg['whisper.language']}' is not listed by this service.")
+        return {"ok": True, "message": "Wyoming speech-to-text service reachable.", "models": models, "notes": notes}
     try:
         with httpx.Client(timeout=10) as client:
             if cfg["whisper.api_type"] == "asr_webservice":
@@ -183,16 +255,19 @@ def _claim(limit: int) -> list[int]:
         return ids
 
 
-def process_job(job_id: int) -> None:
+def process_job(job_id: int) -> str:
+    """Process one job. Returns "ok", "outage", "failed" (recording-specific) or "skip"."""
     with session_scope() as db:
         job = db.get(TranscriptionJob, job_id)
         if job is None:
-            return
+            return "skip"
         tx = db.get(Transmission, job.transmission_id)
         orig = tx.original_audio if tx else None
         if tx is None or orig is None:
             job.status, job.last_error = "failed", "transmission or original audio missing"
-            return
+            if tx is not None:
+                tx.transcript_status = "failed"
+            return "failed"
         path, ctype, tx_id = Path(orig.path), orig.content_type, tx.id
         tx.transcript_status = "running"
     cfg = _cfg()
@@ -202,13 +277,11 @@ def process_job(job_id: int) -> None:
         status.state, status.last_error, status.last_error_at = "error", str(exc), utcnow()
         with session_scope() as db:
             job = db.get(TranscriptionJob, job_id)
-            if job:
+            if job:  # outage: keep its place in the queue, do not count an attempt
                 job.status = "queued"
-                job.attempts += 1
                 job.last_error = str(exc)
-                job.next_attempt_at = utcnow() + _backoff(job.attempts)
                 db.get(Transmission, tx_id).transcript_status = "queued"
-        return
+        return "outage"
     except PermanentFailure as exc:
         status.last_error, status.last_error_at = str(exc), utcnow()
         max_attempts = int(cfg.get("whisper.max_attempts") or 0)
@@ -224,7 +297,7 @@ def process_job(job_id: int) -> None:
                     job.status = "queued"
                     job.next_attempt_at = utcnow() + _backoff(job.attempts)
                     db.get(Transmission, tx_id).transcript_status = "queued"
-        return
+        return "failed"
     status.state, status.last_success_at = "ok", utcnow()
     with session_scope() as db:
         job = db.get(TranscriptionJob, job_id)
@@ -245,6 +318,7 @@ def process_job(job_id: int) -> None:
     from . import pipeline
 
     pipeline.transcript_ready(tx_id)
+    return "ok"
 
 
 def queue_counts() -> dict[str, int]:
@@ -289,6 +363,7 @@ def requeue(transmission_ids: list[int] | None = None, failed_only: bool = False
                 update(TranscriptionJob).where(TranscriptionJob.status == "queued").values(next_attempt_at=utcnow())
             )
             n = res.rowcount or 0
+    status.paused_until = None  # an explicit retry also ends an outage pause
     wake()
     return n
 
@@ -311,17 +386,33 @@ async def worker() -> None:
             else:
                 if status.state in ("disabled", "unconfigured"):
                     status.state = "idle"
-                conc = max(1, min(16, int(cfg.get("whisper.concurrency") or 1)))
-                ids = await asyncio.to_thread(_claim, conc)
-                if ids:
-                    status.running = len(ids)
-                    await asyncio.gather(*(asyncio.to_thread(process_job, i) for i in ids))
-                    status.running = 0
-                    continue
+                now = utcnow()
+                if status.paused_until and now < status.paused_until:
+                    pass  # outage back-off: wait (a settings change or "retry now" ends it early)
+                else:
+                    # while the service is down, probe it with a single job instead of the whole batch
+                    conc = 1 if status.outage_failures else max(1, min(16, int(cfg.get("whisper.concurrency") or 1)))
+                    ids = await asyncio.to_thread(_claim, conc)
+                    if ids:
+                        status.running = len(ids)
+                        try:
+                            results = await asyncio.gather(*(asyncio.to_thread(process_job, i) for i in ids))
+                        finally:
+                            status.running = 0
+                        if "ok" in results or "failed" in results:
+                            status.outage_failures, status.paused_until = 0, None
+                        if "outage" in results and "ok" not in results:
+                            status.outage_failures += 1
+                            status.paused_until = utcnow() + _backoff(status.outage_failures)
+                        else:
+                            continue
         except Exception:  # noqa: BLE001
             log.exception("transcription worker error")
         _wake.clear()
+        wait = 10.0
+        if status.paused_until:
+            wait = max(1.0, min(wait, (status.paused_until - utcnow()).total_seconds()))
         try:
-            await asyncio.wait_for(_wake.wait(), timeout=10)
+            await asyncio.wait_for(_wake.wait(), timeout=wait)
         except TimeoutError:
             pass

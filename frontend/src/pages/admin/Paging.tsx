@@ -10,9 +10,17 @@ type RGroup = { id: number; name: string; description: string | null; ranges: { 
 
 export default function Paging() {
   const [tab, setTab] = useState<"events" | "unknown" | "tones" | "groups" | "settings">("events");
+  const [monitored, setMonitored] = useState<number | null>(null);
+  const [enabled, setEnabled] = useState(true);
+  useEffect(() => {
+    get("/api/admin/talkgroups", { limit: 2000 }).then((r) => setMonitored(r.items.filter((t: any) => t.tone_monitor).length));
+    get("/api/admin/settings").then((r) => setEnabled(!!r.values["tones.enabled"]));
+  }, [tab]);
   return (
     <div>
       <h1>Two-Tone Paging</h1>
+      {!enabled && <div className="alert warn small">Two-tone detection is switched off (Detection &amp; association tab).</div>}
+      {enabled && monitored === 0 && <div className="alert warn small">No talkgroup is monitored for two-tone pages, so none can be detected. Open <b>Detection &amp; association</b> to turn monitoring on.</div>}
       <Tabs value={tab} onChange={setTab} tabs={[["events", "Recognized pages"], ["unknown", "Unknown tones (review)"], ["tones", "Tone pairs"], ["groups", "Radio ID groups"], ["settings", "Detection & association"]]} />
       {tab === "events" && <Events status="recognized" />}
       {tab === "unknown" && <Events status="unknown" />}
@@ -198,6 +206,35 @@ function RadioGroups() {
   );
 }
 
+function MonitoredTalkgroups() {
+  const [tgs, setTgs] = useState<{ id: number; tone_monitor: boolean }[] | null>(null);
+  const { run, busy } = useAction();
+  const load = useCallback(() => get("/api/admin/talkgroups", { limit: 2000 }).then((r) => setTgs(r.items)), []);
+  useEffect(() => { load(); }, [load]);
+  if (!tgs) return null;
+  const on = tgs.filter((t) => t.tone_monitor).length;
+  const setAll = async (value: boolean) => {
+    await run(() => post("/api/admin/talkgroups/bulk", { ids: tgs.map((t) => t.id), tone_monitor: value }),
+      value ? "Tone detection turned on for all talkgroups" : "Tone detection turned off for all talkgroups");
+    load();
+  };
+  return (
+    <Panel title="Monitored talkgroups">
+      {on === 0
+        ? <div className="alert warn small">No talkgroup has two-tone detection switched on, so no pages can be detected. Turn it on below, or per talkgroup under Systems &amp; Talkgroups (“Two-tone” column).</div>
+        : <p className="small"><b>{on}</b> of {tgs.length} talkgroups are checked for two-tone pages.</p>}
+      <div className="row wrap" style={{ marginTop: 8 }}>
+        <button className="btn small" disabled={busy || on === tgs.length || !tgs.length} onClick={() => setAll(true)}>Turn on for all {tgs.length}</button>
+        <button className="btn small" disabled={busy || on === 0} onClick={() => setAll(false)}>Turn off for all</button>
+      </div>
+      <SettingsForm fields={[
+        { key: "tones.monitor_new_talkgroups", label: "Check newly heard talkgroups automatically", type: "bool", help: "Applies to talkgroups heard for the first time from now on." },
+      ]} />
+      <p className="small muted">Only recordings received while a talkgroup is monitored are analysed. To check older recordings, open one in Recall and choose “Re-run tone detection”.</p>
+    </Panel>
+  );
+}
+
 function PagingSettings() {
   const [groups, setGroups] = useState<RGroup[]>([]);
   const [sel, setSel] = useState<number[] | null>(null);
@@ -208,6 +245,8 @@ function PagingSettings() {
   }, []);
   return (
     <div className="grid2">
+      <div>
+      <MonitoredTalkgroups />
       <Panel title="Detection">
         <p className="small muted">Detection runs only on talkgroups with <b>Two-tone</b> ticked (Systems &amp; Talkgroups). Analysis reads a decoded copy; original recordings are never modified.</p>
         <SettingsForm fields={[
@@ -218,6 +257,7 @@ function PagingSettings() {
           { key: "tones.postroll_seconds", label: "Post-roll (seconds)", type: "number", help: "Traffic this long after the tones is considered for attachment." },
         ]} />
       </Panel>
+      </div>
       <Panel title="Traffic association">
         <p className="small muted">The page and its tone audio are always recorded. Additional traffic in the pre/post-roll window is attached only when it matches these rules; every decision is stored with its reason.</p>
         <div className="form-row">

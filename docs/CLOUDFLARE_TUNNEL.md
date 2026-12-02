@@ -24,4 +24,5 @@ Open-P25 works behind a Cloudflare Tunnel (`cloudflared`) without exposing any p
 * Idle WebSockets are closed after about 100 s by Cloudflare. The server pings every 20 s and the client every 25 s, which
   keeps connections open. The client reconnects automatically if a connection drops anyway.
 * The real client IP (used for login throttling, audit entries and the SDRTrunk IP allowlist) comes from `X-Forwarded-For`, which
-  `cloudflared` sets. Traffic that arrives through the tunnel appears to come from the `cloudflared` container. For that reason, an SDRTrunk IP allowlist works best when SDRTrunk uploads directly over the LAN.
+  `cloudflared` sets. Open-P25 trusts that header only from `OPEN_P25_TRUSTED_PROXIES` (default: loopback and Docker bridge
+  networks). If cloudflared runs with its own LAN IP (for example on Unraid's `br0`), add that IP to the variable. Traffic that arrives through the tunnel appears to come from the `cloudflared` container. For that reason, an SDRTrunk IP allowlist works best when SDRTrunk uploads directly over the LAN.

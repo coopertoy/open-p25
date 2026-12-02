@@ -6,7 +6,7 @@ call and records it. It also transcribes calls, detects two-tone pages and makes
 
 * **Scanner** – live audio in the browser for several talkgroups at once. Calls play in order from an automatic queue, and each user's queue and selections are separate. The last 25 calls stay in the history.
 * **Recall** – search past traffic with any combination of filters (time, talkgroup, category, radio, transcript text, paging and more). You can play results back in sequence. You can also build traffic groups with an address and case number, protect recordings from retention, and export to PDF, XLSX, audio ZIP or a full bundle.
-* **Transcripts** – calls go to your own Whisper server (OpenAI-compatible API or `whisper-asr-webservice`). Only administrators can correct a transcript.
+* **Transcripts** – calls go to your own Whisper server (Wyoming / `wyoming-faster-whisper`, an OpenAI-compatible API, or `whisper-asr-webservice`). Only administrators can correct a transcript.
 * **Two-tone paging** – an FFT detector matches configured tone pairs. It can link the voice traffic that follows to a page, limited to radio ID groups you choose. Pages can trigger browser push notifications.
 * **Administration** – users, single-device accounts, profiles (talkgroup permissions), the talkgroup and radio directory, categories, storage and retention, scheduled backups, audit log, diagnostics and a dashboard.
 * **PWA** – you can install it to a phone or desktop, and it supports Web Push notifications.
@@ -37,6 +37,7 @@ Next:
 | Unraid / Docker deployment | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) |
 | Cloudflare Tunnel | [docs/CLOUDFLARE_TUNNEL.md](docs/CLOUDFLARE_TUNNEL.md) |
 | SDRTrunk configuration | [docs/SDRTRUNK.md](docs/SDRTRUNK.md) |
+| Whisper transcription (Wyoming, OpenAI-compatible, ASR webservice) | [docs/WHISPER.md](docs/WHISPER.md) |
 | Backup and restore | [docs/BACKUP_RESTORE.md](docs/BACKUP_RESTORE.md) |
 | PWA, notifications and platform limits | [docs/PWA_AND_PLATFORMS.md](docs/PWA_AND_PLATFORMS.md) |
 | MCP server and client setup | [docs/MCP.md](docs/MCP.md) |

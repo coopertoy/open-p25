@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import uuid
@@ -83,14 +84,43 @@ def check_capacity(root: Path) -> str | None:
     return None
 
 
+def min_free_bytes() -> int:
+    return max(0, int(settings_store.get("storage.min_free_mb") or 0)) * 1024 * 1024
+
+
+def write_problem(root: Path | None = None) -> str | None:
+    """Why a new recording could not be stored right now (None = OK).
+
+    Used both before each write and for SDRTrunk's connection test, so that SDRTrunk
+    stops sending (and holds calls in its own queue) while storage is unusable.
+    """
+    root = root or recordings_dir()
+    probe = root
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    if not os.access(probe, os.W_OK):
+        return f"recording directory {root} is not writable"
+    try:
+        free, _ = free_space(root)
+    except OSError as exc:
+        return f"recording storage unavailable: {exc}"
+    if free < min_free_bytes():
+        return (f"recording storage below the configured minimum free space "
+                f"({free // (1024 * 1024)} MB free, minimum {min_free_bytes() // (1024 * 1024)} MB)")
+    return None
+
+
 def save_original(data: bytes, started_at: datetime, filename: str | None) -> StoredFile:
     root = recordings_dir()
     try:
         free, _ = free_space(root)
     except OSError as exc:
         raise StorageError(f"recording storage unavailable: {exc}") from exc
-    if free < len(data) + 50 * 1024 * 1024:
-        raise StorageError("recording storage is full")
+    # Refuse a write that would leave less than the configured minimum free space.
+    if free - len(data) < min_free_bytes():
+        raise StorageError(
+            f"recording storage below the configured minimum free space "
+            f"({free // (1024 * 1024)} MB free, minimum {min_free_bytes() // (1024 * 1024)} MB)")
     ext = sniff_extension(data, filename)
     day_dir = root / f"{started_at:%Y}" / f"{started_at:%m}" / f"{started_at:%d}"
     try:
@@ -136,9 +166,21 @@ def probe_duration_ms(path: Path) -> int | None:
             check=False,
         )
         dur = json.loads(out.stdout or b"{}").get("format", {}).get("duration")
-        return int(float(dur) * 1000) if dur else None
+        if dur:
+            return int(float(dur) * 1000)
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
+        pass
+    # Fallback without ffprobe: decode with ffmpeg and read the final timestamp.
+    try:
+        out = subprocess.run(["ffmpeg", "-nostdin", "-i", str(path), "-f", "null", "-"],
+                             capture_output=True, timeout=30, check=False)
+        times = re.findall(rb"time=(\d+):(\d+):(\d+(?:\.\d+)?)", out.stderr)
+        if times:
+            h, m, sec = times[-1]
+            return int((int(h) * 3600 + int(m) * 60 + float(sec)) * 1000)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return None
 
 
 def decode_pcm(path: Path, rate: int = 8000):

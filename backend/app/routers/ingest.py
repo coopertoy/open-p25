@@ -36,6 +36,17 @@ def _ip_allowed(ip: str | None) -> bool:
     return False
 
 
+def _request_details(request: Request, fields: dict[str, str], audio: bytes | None) -> dict:
+    return {
+        "fields": sorted(k for k in fields if k != "key"),
+        "audio_bytes": len(audio) if audio is not None else None,
+        "http_version": request.scope.get("http_version"),
+        "content_type": (request.headers.get("content-type") or "")[:80],
+        "content_length": request.headers.get("content-length"),
+        "upgrade_header": request.headers.get("upgrade"),
+    }
+
+
 @router.post("/api/call-upload")
 @router.post("/api/sdrtrunk/call-upload")
 async def call_upload(request: Request, background: BackgroundTasks) -> PlainTextResponse:
@@ -47,7 +58,8 @@ async def call_upload(request: Request, background: BackgroundTasks) -> PlainTex
     try:
         form = await request.form(max_files=2, max_fields=50, max_part_size=MAX_AUDIO)
     except Exception as exc:  # noqa: BLE001
-        ingest.record_event("warning", f"Malformed upload: {exc}", source)
+        ingest.stats.rejected += 1
+        ingest.record_event("warning", f"Malformed upload: {exc}", source, _request_details(request, {}, None))
         return PlainTextResponse("malformed upload", status_code=400)
     fields: dict[str, str] = {}
     audio: bytes | None = None
@@ -74,6 +86,10 @@ async def call_upload(request: Request, background: BackgroundTasks) -> PlainTex
     from starlette.concurrency import run_in_threadpool
 
     result = await run_in_threadpool(ingest.ingest_call, fields, audio, audio_name, source)
+    if result.status_code == 400 and result.body == ingest.MSG_TEST:
+        # A real upload without a talkgroup. Record enough to diagnose it (never the key or audio).
+        ingest.record_event("warning", "Upload rejected: no talkgroup in request", source, _request_details(
+            request, fields, audio))
     if result.transmission_id:
         background.add_task(run_in_threadpool, pipeline.after_ingest, result.transmission_id)
     return PlainTextResponse(result.body, status_code=result.status_code, background=background)

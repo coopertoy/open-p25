@@ -8,6 +8,10 @@ import { Modal, MultiSelect, Pager, Panel, useAction, useToast } from "../compon
 interface FilterForm {
   from: string; to: string; talkgroup_ids: number[]; radio: string; q: string; paging: boolean; group_id: string; case_number: string;
 }
+function activeCount(f: FilterForm): number {
+  return [f.from, f.to, f.talkgroup_ids.length, f.radio, f.q, f.paging, f.group_id, f.case_number].filter(Boolean).length;
+}
+
 const EMPTY: FilterForm = { from: "", to: "", talkgroup_ids: [], radio: "", q: "", paging: false, group_id: "", case_number: "" };
 const LIMIT = 50;
 
@@ -64,8 +68,15 @@ export default function Recall() {
   useEffect(() => { search(applied, offset); }, [applied, offset, search]);
   useEffect(() => { contRef.current = { continuous, items: data.items, offset, total: data.total ?? 0 }; }, [continuous, data, offset]);
 
-  function apply() { setOffset(0); setSelected(new Set()); setApplied(form); }
+  function apply() { setOffset(0); setSelected(new Set()); setApplied(form); if (narrow()) setFiltersOpen(false); }
   function reset() { setForm(EMPTY); setOffset(0); setApplied(EMPTY); }
+  function showGroupOnly(groupId: number) {
+    const f = { ...EMPTY, group_id: String(groupId) };
+    setForm(f); setOffset(0); setSelected(new Set()); setApplied(f);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+  const [filtersOpen, setFiltersOpen] = useState(true);
+  const narrow = () => window.matchMedia("(max-width: 760px)").matches;
 
   function play(t: Transmission) {
     setPlaying(t);
@@ -105,8 +116,11 @@ export default function Recall() {
 
   return (
     <div className="main">
-      <Panel title="Search transmissions" flush>
-        <form className="filters" onSubmit={(e) => { e.preventDefault(); apply(); }}>
+      <Panel title="Search transmissions" flush actions={
+        <button type="button" className="btn small show-mobile" onClick={() => setFiltersOpen(!filtersOpen)} aria-expanded={filtersOpen}>
+          {filtersOpen ? "Hide filters" : `Filters${activeCount(applied) ? ` (${activeCount(applied)})` : ""}`}
+        </button>}>
+        <form className={"filters" + (filtersOpen ? "" : " collapsed")} onSubmit={(e) => { e.preventDefault(); apply(); }}>
           <label className="field">From date<input type="date" value={form.from} onChange={(e) => setForm({ ...form, from: e.target.value })} /></label>
           <label className="field">To date<input type="date" value={form.to} onChange={(e) => setForm({ ...form, to: e.target.value })} /></label>
           <label className="field">Talkgroups
@@ -114,7 +128,7 @@ export default function Recall() {
               label={tgLabel} group={(t) => t.category || "Uncategorized"} placeholder="All permitted" />
           </label>
           <label className="field">Radio ID or alias<input value={form.radio} onChange={(e) => setForm({ ...form, radio: e.target.value })} placeholder="e.g. 4501 or Engine 5" /></label>
-          <label className="field" style={{ minWidth: 220 }}>Transcript contains<input type="search" value={form.q} onChange={(e) => setForm({ ...form, q: e.target.value })} placeholder='words or "exact phrase"' /></label>
+          <label className="field" style={{ minWidth: 220 }}>Transcript contains<input type="search" value={form.q} onChange={(e) => setForm({ ...form, q: e.target.value })} placeholder='words, "exact phrase", OR' title='All words must match. Use "quotes" for an exact phrase and OR between words for either one, e.g. fire OR smoke.' /></label>
           <label className="field">Traffic group
             <select value={form.group_id} onChange={(e) => setForm({ ...form, group_id: e.target.value })}>
               <option value="">Any</option>
@@ -151,7 +165,7 @@ export default function Recall() {
           </div>
         )}
         <div className="table-wrap">
-          <table className="data">
+          <table className="data recall-table">
             <thead>
               <tr>
                 {isAdmin && <th style={{ width: 24 }}><input type="checkbox" aria-label="Select page"
@@ -163,17 +177,17 @@ export default function Recall() {
             <tbody>
               {data.items.map((t) => (
                 <tr key={t.id} className={"clickable" + (playing?.id === t.id ? " active" : "")} onClick={() => setDetail(t.id)}>
-                  {isAdmin && <td onClick={(e) => e.stopPropagation()}><input type="checkbox" checked={selected.has(t.id)} onChange={() => { const s = new Set(selected); s.has(t.id) ? s.delete(t.id) : s.add(t.id); setSelected(s); }} /></td>}
-                  <td onClick={(e) => e.stopPropagation()}><button className="btn small" disabled={!t.audio_url} onClick={() => play(t)} aria-label="Play">▶</button></td>
-                  <td className="nowrap mono">{fmtTime(t.started_at)}</td>
-                  <td className="nowrap">{t.system}</td>
-                  <td>{t.talkgroup}{t.talkgroup !== String(t.tgid) && <span className="muted small"> {t.tgid}</span>}</td>
-                  <td className="nowrap">{radioLabel(t)}</td>
-                  <td className="right nowrap">{fmtDur(t.duration_ms)}</td>
-                  <td className="transcript">{t.transcript || <span className="muted small">{t.transcript_status === "queued" || t.transcript_status === "running" ? "Transcription pending" : "—"}</span>}</td>
-                  <td className="nowrap">
+                  {isAdmin && <td className="c-chk" onClick={(e) => e.stopPropagation()}><input type="checkbox" checked={selected.has(t.id)} onChange={() => { const s = new Set(selected); s.has(t.id) ? s.delete(t.id) : s.add(t.id); setSelected(s); }} /></td>}
+                  <td className="c-play" onClick={(e) => e.stopPropagation()}><button className="btn small" disabled={!t.audio_url} onClick={() => play(t)} aria-label="Play">▶</button></td>
+                  <td className="c-time nowrap mono">{fmtTime(t.started_at)}</td>
+                  <td className="c-sys nowrap">{t.system}</td>
+                  <td className="c-tg">{t.talkgroup}{t.talkgroup !== String(t.tgid) && <span className="muted small"> {t.tgid}</span>}</td>
+                  <td className="c-radio nowrap">{radioLabel(t)}</td>
+                  <td className="c-dur right nowrap">{fmtDur(t.duration_ms)}</td>
+                  <td className="c-tx transcript">{t.transcript || <span className="muted small">{t.transcript_status === "queued" || t.transcript_status === "running" ? "Transcription pending" : "—"}</span>}</td>
+                  <td className="c-flags">
                     {t.paging?.map((p) => <span key={p.id} className={"badge " + (p.status === "recognized" ? "warn" : "")} title={`${p.tone_a_hz} / ${p.tone_b_hz} Hz`}>{p.definition || "Unknown tones"}</span>)}
-                    {t.groups?.map((g) => <span key={g.id} className="badge accent" title={g.address || ""}>{g.case_number || g.title}</span>)}
+                    {t.groups?.map((g) => <button type="button" key={g.id} className="badge accent badge-link" title={`Show all of “${g.title}”${g.address ? ` · ${g.address}` : ""}`} onClick={(e) => { e.stopPropagation(); showGroupOnly(g.id); }}>{g.case_number || g.title}</button>)}
                     {t.protected && <span className="badge ok">Protected</span>}
                   </td>
                 </tr>
@@ -186,14 +200,14 @@ export default function Recall() {
         <Pager total={data.total} limit={LIMIT} offset={offset} onChange={setOffset} />
       </div>
 
-      {detail !== null && <TransmissionDetail id={detail} isAdmin={isAdmin} onClose={() => setDetail(null)} onChanged={() => search(applied, offset)} onPlay={play} />}
+      {detail !== null && <TransmissionDetail id={detail} isAdmin={isAdmin} onShowGroup={(gid) => { setDetail(null); showGroupOnly(gid); }} onClose={() => setDetail(null)} onChanged={() => search(applied, offset)} onPlay={play} />}
       {showGroup && <AddToGroup ids={[...selected]} groups={opts?.groups || []} onClose={() => setShowGroup(false)} onDone={() => { setShowGroup(false); loadOpts(); search(applied, offset); }} />}
       {exportsOpen && <ExportDialog filters={toApi(applied)} selected={[...selected]} onClose={() => setExportsOpen(false)} />}
     </div>
   );
 }
 
-function TransmissionDetail({ id, isAdmin, onClose, onChanged, onPlay }: { id: number; isAdmin: boolean; onClose: () => void; onChanged: () => void; onPlay: (t: Transmission) => void }) {
+function TransmissionDetail({ id, isAdmin, onShowGroup, onClose, onChanged, onPlay }: { id: number; isAdmin: boolean; onShowGroup: (groupId: number) => void; onClose: () => void; onChanged: () => void; onPlay: (t: Transmission) => void }) {
   const [d, setD] = useState<any>(null);
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState("");
@@ -221,7 +235,7 @@ function TransmissionDetail({ id, isAdmin, onClose, onChanged, onPlay }: { id: n
         </dl>
         <div>
           <h3 style={{ marginTop: 0 }}>Traffic groups</h3>
-          {d.groups.length ? d.groups.map((g: any) => <div key={g.id}>{g.title}{g.address ? ` · ${g.address}` : ""}{g.case_number ? ` · Case ${g.case_number}` : ""}</div>) : <div className="muted">None</div>}
+          {d.groups.length ? d.groups.map((g: any) => <div key={g.id}>{g.title}{g.address ? ` · ${g.address}` : ""}{g.case_number ? ` · Case ${g.case_number}` : ""} <button type="button" className="btn link small" onClick={() => onShowGroup(g.id)}>Show all calls</button></div>) : <div className="muted">None</div>}
           <h3>Two-tone paging</h3>
           {d.paging.length ? d.paging.map((p: any) => <div key={p.id}>{p.definition || "Unknown tone pair"} — {p.tone_a_hz} Hz / {p.tone_b_hz} Hz</div>) : <div className="muted">No tones detected in this recording</div>}
           {d.paging_associations.length > 0 && <>

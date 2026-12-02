@@ -44,13 +44,14 @@ DEFAULTS: dict[str, Any] = {
     "whisper.extra_options": {},
     "whisper.concurrency": 1,
     "whisper.timeout_seconds": 120,
-    "whisper.max_attempts": 0,  # 0 = retry forever
+    "whisper.max_attempts": 5,  # recording-specific failures only; outages never count. 0 = unlimited
     "whisper.retry_base_seconds": 30,
     "whisper.retry_max_seconds": 900,
     "whisper.min_duration_ms": 0,
     "whisper.api_key": "",
     # two-tone
     "tones.enabled": True,
+    "tones.monitor_new_talkgroups": True,  # newly heard talkgroups get tone detection switched on
     "tones.preroll_seconds": 10,
     "tones.postroll_seconds": 120,
     "tones.min_tone_a_ms": 600,
