@@ -33,8 +33,8 @@ export default function StorageBackups() {
           </Panel>
           <Panel title="Storage and retention settings">
             <SettingsForm onSaved={load} fields={[
-              { key: "storage.recordings_dir", label: "Recordings directory", placeholder: "/recordings", help: "Path inside the container (map it to an Unraid share). Blank = /data/recordings. New recordings are written here; existing files stay where they are." },
-              { key: "storage.min_free_mb", label: "Warn when free space below (MB)", type: "number" },
+              { key: "storage.recordings_dir", label: "Recordings directory", placeholder: "/recordings", help: "Path inside the container, e.g. /recordings, which the Unraid template maps to a share (Docker tab → Edit → Recordings). Blank = /data/recordings (the appdata location). Changing it affects new recordings only: existing files are not moved and keep playing from where they are, so keep the old location mapped." },
+              { key: "storage.min_free_mb", label: "Minimum free space (MB)", type: "number", help: "Below this, new calls are refused and SDRTrunk's connection test fails so SDRTrunk holds calls in its own queue (up to its maximum recording age). The dashboard warns as well." },
               { key: "storage.warn_free_percent", label: "Warn when free space below (%)", type: "number" },
               { key: "retention.recordings_days", label: "Keep recordings for (days)", type: "number", help: "0 = keep forever. Protected recordings are never deleted automatically." },
               { key: "retention.run_hour", label: "Run retention at hour (UTC, 0–23)", type: "number" },

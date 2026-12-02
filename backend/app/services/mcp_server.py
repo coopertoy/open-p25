@@ -156,7 +156,7 @@ def search_transmissions(
     offset: int = 0,
     order: str = "desc",
 ) -> dict[str, Any]:
-    """Search transmissions. All filters combine (AND). transcript_query is full-text (quote phrases).
+    """Search transmissions. All filters combine (AND). transcript_query is full-text: words must all match, "quoted phrases" match exactly, OR between terms matches either.
     start/end are ISO-8601 datetimes (UTC unless an offset is given); end is exclusive. talkgroup_ids are
     Open-P25 talkgroup ids (see list_talkgroups). radio is a radio ID number or alias text. Returns
     transmission records with ids, timestamps, talkgroup, radio, duration, transcript and links."""

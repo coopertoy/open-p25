@@ -111,3 +111,23 @@ def test_unknown_tone_logged_without_notification(client, tmp_path):
     ev = _wait(lambda: client.get("/api/admin/paging", params={"status": "unknown"}).json()["items"])
     assert ev[0]["definition"] is None and not ev[0]["notified"]
     assert len(client.get("/api/admin/notifications").json()["items"]) == before
+
+
+def test_new_talkgroups_monitored_for_tones_by_default(client, tone_mp3):
+    """No manual per-talkgroup switch needed: a never-seen talkgroup's first page is detected."""
+    login(client)
+    h = csrf(client)
+    upload(client, base_fields(dateTime="1767295000", talkgroup="2777", source="1"), tone_mp3 + b"new")
+    tg = client.get("/api/admin/talkgroups", params={"q": "2777"}).json()["items"][0]
+    assert tg["tone_monitor"] is True
+    ev = _wait(lambda: [e for e in client.get("/api/admin/paging", params={"status": "recognized"}).json()["items"]
+                        if e["talkgroup_id"] == tg["id"]])
+    assert ev[0]["definition"] == "Station 5"
+
+    # the default can be switched off for talkgroups heard later
+    client.put("/api/admin/settings", json={"values": {"tones.monitor_new_talkgroups": False}}, headers=h)
+    try:
+        upload(client, base_fields(dateTime="1767295100", talkgroup="2778", source="1"), tone_mp3 + b"off")
+        assert client.get("/api/admin/talkgroups", params={"q": "2778"}).json()["items"][0]["tone_monitor"] is False
+    finally:
+        client.put("/api/admin/settings", json={"values": {"tones.monitor_new_talkgroups": True}}, headers=h)

@@ -56,8 +56,13 @@ class IngestStats:
     duplicates: int = 0
     rejected: int = 0
     errors: int = 0
+    tests: int = 0
+    rejected_no_talkgroup: int = 0
     last_call_at: datetime | None = None
     last_test_at: datetime | None = None
+    last_test_result: str | None = None
+    last_rejection: str | None = None
+    last_rejection_at: datetime | None = None
     last_error: str | None = None
     last_error_at: datetime | None = None
     last_source: str | None = None
@@ -119,7 +124,8 @@ def _get_or_create_directory(
         tg = db.scalar(select(Talkgroup).where(Talkgroup.system_id == system.id, Talkgroup.tgid == tgid))
         if tg is None:
             # Placeholder: no display name yet; the numeric ID is shown until an admin names it.
-            tg = Talkgroup(system_id=system.id, tgid=tgid)
+            tg = Talkgroup(system_id=system.id, tgid=tgid,
+                           tone_monitor=bool(settings_store.get("tones.monitor_new_talkgroups")))
             db.add(tg)
             db.flush()
         tg.last_seen_at = now
@@ -154,11 +160,21 @@ def ingest_call(
         return IngestResult(503, "Ingestion is disabled in Open-P25 settings")
 
     tgid = _int(fields.get("talkgroup"))
-    if str(fields.get("test", "")).strip() in {"1", "true"} or not tgid:
-        if str(fields.get("test", "")).strip() in {"1", "true"}:
-            stats.last_test_at = now
-            return IngestResult(200, MSG_TEST)
+    if str(fields.get("test", "")).strip() in {"1", "true"}:
+        stats.tests += 1
+        stats.last_test_at = now
+        problem = storage.write_problem()
+        if problem:
+            # A failed test keeps SDRTrunk from sending calls we cannot store; it holds them
+            # in its own queue (up to its maximum recording age) and re-tests periodically.
+            stats.last_test_result = f"refused: {problem}"
+            return IngestResult(503, f"Open-P25 cannot store calls: {problem}")
+        stats.last_test_result = "ok"
+        return IngestResult(200, MSG_TEST)
+    if not tgid:
         stats.rejected += 1
+        stats.rejected_no_talkgroup += 1
+        stats.last_rejection, stats.last_rejection_at = "no talkgroup in upload", now
         return IngestResult(400, MSG_TEST)
     if not audio:
         stats.rejected += 1
@@ -193,8 +209,10 @@ def ingest_call(
         stats.errors += 1
         stats.last_error, stats.last_error_at = str(exc), now
         stats.storage_warning = str(exc)
+        stats.last_rejection, stats.last_rejection_at = f"storage: {exc}", now
         record_event("error", f"Recording not stored: {exc}", source, {"talkgroup": tgid})
-        # non-200 makes SDRTrunk keep the call in its replay queue
+        # SDRTrunk logs this call as failed and does not resend it; its next connection
+        # test then fails too (see write_problem), so later calls wait in SDRTrunk's queue.
         return IngestResult(507, f"storage error: {exc}")
 
     duration_ms = storage.probe_duration_ms(stored.path)

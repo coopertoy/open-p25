@@ -28,8 +28,9 @@ function SdrTrunk() {
           <dl className="kv">
             <dt>State</dt><dd><Status state={sdrState(s.state)}>{s.message}</Status></dd>
             <dt>Last call</dt><dd>{s.last_call_at ? `${fmtTime(s.last_call_at)} (${ago(s.last_call_at)})` : "—"}</dd>
-            <dt>Last connection test</dt><dd>{s.last_test_at ? fmtTime(s.last_test_at) : "—"}</dd>
-            <dt>Since start-up</dt><dd>{s.accepted} accepted · {s.duplicates} duplicates ignored · {s.rejected} rejected · {s.errors} errors</dd>
+            <dt>Last connection test</dt><dd>{s.last_test_at ? `${fmtTime(s.last_test_at)} (${s.last_test_result || "ok"})` : "—"}</dd>
+            <dt>Since start-up</dt><dd><b>{s.accepted} calls stored</b> · {s.duplicates} duplicates ignored · {s.rejected} rejected · {s.errors} storage errors · {s.tests} connection tests</dd>
+            {s.last_rejection && <><dt>Last rejection</dt><dd className="warn">{s.last_rejection} ({ago(s.last_rejection_at)})</dd></>}
             <dt>Last source</dt><dd>{s.last_source || "—"}</dd>
             {s.last_error && <><dt>Last error</dt><dd className="err">{s.last_error} ({ago(s.last_error_at)})</dd></>}
           </dl>
@@ -50,21 +51,31 @@ function SdrTrunk() {
             <li>In SDRTrunk open <b>View → Playlist Editor → Streaming</b> and add a stream of type <b>Rdio Scanner</b>.</li>
             <li>Set <b>Host</b> to <code className="secret-box" style={{ display: "inline-block", padding: "1px 4px" }}>{s.upload_url}</code> (use the LAN address of this server if SDRTrunk runs on your network).</li>
             <li>Set <b>API Key</b> to the key configured here (any value if none is configured) and <b>System ID</b> to a number identifying this radio system.</li>
-            <li>Press SDRTrunk's test/connect: the state here changes to "connection test received".</li>
+            <li>Press SDRTrunk's test/connect: the state here changes to "connection test received". A passing test only proves the address and key; confirm that <b>calls stored</b> goes up once traffic is heard.</li>
             <li>In the <b>Aliases</b> tab, add the stream to the aliases (talkgroups) that should be recorded — SDRTrunk only streams aliased calls with a stream assigned.</li>
           </ol>
-          <p className="small muted">SDRTrunk retries calls that fail to upload; Open-P25 recognises resent calls and does not store duplicates. If Open-P25 is offline longer than SDRTrunk keeps its replay queue, calls from that period are missing — Open-P25 will not invent them. Verified against SDRTrunk's Rdio Scanner broadcaster (0.6.x).</p>
+          <p className="small muted"><b>What happens when uploads fail</b> (from SDRTrunk's Rdio Scanner broadcaster source): an upload that gets an error answer is logged in SDRTrunk as failed and is <b>not resent</b>. While SDRTrunk's connection test fails (Open-P25 offline, ingest disabled, or recording storage full or unwritable), SDRTrunk keeps new calls in memory and sends them once the test passes, but only up to its maximum recording age, and the queue is lost if SDRTrunk restarts. Open-P25 recognises duplicates and does not store them twice.</p>
         </Panel>
         <Panel title="Recent ingest problems" flush>
           <table className="data">
             <thead><tr><th>Time</th><th>Level</th><th>Message</th></tr></thead>
-            <tbody>{s.events.map((e: any, i: number) => <tr key={i}><td className="nowrap">{fmtTime(e.ts)}</td><td className={e.level === "error" ? "err" : "warn"}>{e.level}</td><td>{e.message}<div className="small muted">{e.source}</div></td></tr>)}</tbody>
+            <tbody>{s.events.map((e: any, i: number) => <tr key={i}><td className="nowrap">{fmtTime(e.ts)}</td><td className={e.level === "error" ? "err" : "warn"}>{e.level}</td><td>{e.message}<div className="small muted">{e.source}</div>{e.details && <div className="small muted mono wrap-anywhere">{Object.entries(e.details).filter(([, v]) => v !== null && v !== undefined).map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(",") : v}`).join(" · ")}</div>}</td></tr>)}</tbody>
           </table>
           {s.events.length === 0 && <div className="empty">No problems recorded.</div>}
         </Panel>
       </div>
     </div>
   );
+}
+
+const OPTION_NAMES: Record<string, string> = { model: "Model", language: "Language", task: "Task", prompt: "Initial prompt", temperature: "Temperature", extra_options: "Additional options", api_key: "API key" };
+
+function OptionSupport({ type, supported }: { type?: string; supported?: Record<string, string[]> }) {
+  if (!type || !supported?.[type]) return null;
+  const ok = supported[type];
+  const ignored = Object.keys(OPTION_NAMES).filter((k) => !ok.includes(k));
+  if (!ignored.length) return null;
+  return <div className="alert info small" style={{ marginTop: 10 }}>With this service type these settings are <b>not sent</b> and have no effect: {ignored.map((k) => OPTION_NAMES[k]).join(", ")}.</div>;
 }
 
 function Whisper() {
@@ -76,13 +87,13 @@ function Whisper() {
   return (
     <div className="grid2">
       <Panel title="Whisper service">
-        <p className="small muted">Whisper runs as a separate service (for example faster-whisper-server/Speaches or whisper-asr-webservice). Open-P25 sends it a copy of each recording; the original is never changed. If the service is down, recording continues and transcription jobs wait in the queue.</p>
+        <p className="small muted">Whisper runs as a separate service: an OpenAI-compatible server (faster-whisper-server/Speaches), whisper-asr-webservice, or a Wyoming service such as wyoming-faster-whisper (the Home Assistant Whisper container, port 10300). Open-P25 sends it a copy of each recording; the original is never changed. If the service is down, recording continues and transcription jobs wait in the queue.</p>
         <SettingsForm onSaved={() => { setTest(null); load(); }} fields={[
           { key: "whisper.enabled", label: "Transcribe new recordings", type: "bool" },
-          { key: "whisper.api_type", label: "Service API", type: "select", options: [["openai", "OpenAI-compatible (/v1/audio/transcriptions)"], ["asr_webservice", "whisper-asr-webservice (/asr)"]] },
-          { key: "whisper.base_url", label: "Service URL", placeholder: "http://192.168.1.50:8000", help: "Host and port of the Whisper service as reachable from the Open-P25 container." },
+          { key: "whisper.api_type", label: "Service API", type: "select", options: [["openai", "OpenAI-compatible (/v1/audio/transcriptions)"], ["asr_webservice", "whisper-asr-webservice (/asr)"], ["wyoming", "Wyoming protocol (wyoming-faster-whisper)"]] },
+          { key: "whisper.base_url", label: "Service address", placeholder: "http://192.168.1.50:8000 or tcp://192.168.1.50:10300", help: "As reachable from the Open-P25 container. HTTP services: http://host:port. Wyoming: tcp://host:port." },
           { key: "whisper.api_key", label: "API key (if required)", type: "secret" },
-          { key: "whisper.model", label: "Model", placeholder: "e.g. Systran/faster-whisper-small.en", help: "Sent to OpenAI-compatible services. Use “Test connection” to list the models the service actually offers." },
+          { key: "whisper.model", label: "Model", placeholder: "e.g. Systran/faster-whisper-small.en", help: "Use “Test connection” to list the models the service actually offers. Wyoming and whisper-asr-webservice use the model loaded when the service started." },
           { key: "whisper.language", label: "Language", placeholder: "en (blank = auto-detect)" },
           { key: "whisper.task", label: "Task", type: "select", options: [["transcribe", "Transcribe"], ["translate", "Translate to English"]] },
           { key: "whisper.prompt", label: "Initial prompt", help: "Optional vocabulary hint, e.g. unit names and street names." },
@@ -93,13 +104,14 @@ function Whisper() {
           { key: "whisper.min_duration_ms", label: "Skip recordings shorter than (ms)", type: "number" },
           { key: "whisper.retry_base_seconds", label: "First retry after (s)", type: "number" },
           { key: "whisper.retry_max_seconds", label: "Maximum retry interval (s)", type: "number" },
-          { key: "whisper.max_attempts", label: "Give up after attempts", type: "number", help: "Applies only when the service rejects a specific file. 0 = never give up. Outages never use up attempts." },
-        ]} extra={(draft) => (
+          { key: "whisper.max_attempts", label: "Give up after attempts", type: "number", help: "Counts only failures specific to one recording (the service rejected it, or it cannot be decoded). 0 = never give up. Outages never use up attempts: the queue pauses and the service is re-tried with increasing intervals." },
+        ]} extra={(draft) => (<>
+          <OptionSupport type={draft["whisper.api_type"]} supported={s?.supported_options} />
           <div className="row" style={{ marginTop: 10 }}>
             <button className="btn" disabled={busy} onClick={async () => { const r = await run(() => post("/api/admin/integrations/whisper/test", { values: draft })); if (r) setTest(r); }}>Test connection</button>
             {test && <Status state={test.ok ? "ok" : "err"}>{test.message}</Status>}
           </div>
-        )} />
+        </>)} />
         {test?.models?.length > 0 && <div className="small" style={{ marginTop: 6 }}>Models offered: <span className="mono">{test.models.join(", ")}</span></div>}
         {test?.notes?.map((n: string) => <div key={n} className="alert warn small" style={{ marginTop: 6 }}>{n}</div>)}
       </Panel>
@@ -113,6 +125,7 @@ function Whisper() {
               <dt>Failed</dt><dd>{s.queue.failed}</dd>
               <dt>Oldest waiting</dt><dd>{s.queue.oldest_pending ? ago(s.queue.oldest_pending) : "—"}</dd>
               <dt>Last success</dt><dd>{s.last_success_at ? fmtTime(s.last_success_at) : "—"}</dd>
+              {s.paused_until && <><dt>Outage pause</dt><dd className="small">Service unreachable; next try {fmtTime(s.paused_until)} ({s.outage_failures} failed {s.outage_failures === 1 ? "try" : "tries"}). Queued recordings keep their attempts.</dd></>}
               {s.last_error && <><dt>Last error</dt><dd className="err small">{s.last_error}</dd></>}
             </dl>
             <div className="row" style={{ marginTop: 10 }}>

@@ -33,7 +33,7 @@ export function Modal({ title, onClose, children, footer, wide }: { title: React
 }
 
 export function Status({ state, children }: { state: "ok" | "warn" | "err" | "idle"; children: ReactNode }) {
-  return <span className="nowrap"><span className={"dot " + (state === "idle" ? "" : state)} />{children}</span>;
+  return <span className="status"><span className={"dot " + (state === "idle" ? "" : state)} />{children}</span>;
 }
 
 export function Tabs<T extends string>({ tabs, value, onChange }: { tabs: [T, string][]; value: T; onChange: (v: T) => void }) {

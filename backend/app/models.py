@@ -154,7 +154,8 @@ class Talkgroup(Base):
 
     @property
     def display_name(self) -> str:
-        return self.name or str(self.tgid)
+        # Admin-set name wins; otherwise SDRTrunk's alias label; otherwise the numeric ID.
+        return self.name or self.source_label or str(self.tgid)
 
 
 class Radio(Base):
@@ -173,7 +174,7 @@ class Radio(Base):
 
     @property
     def display_name(self) -> str:
-        return self.alias or str(self.radio_id)
+        return self.alias or self.source_alias or str(self.radio_id)
 
 
 class ScannerProfile(Base):

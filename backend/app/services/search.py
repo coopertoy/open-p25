@@ -50,17 +50,41 @@ def remove_from_index(db: Session, transmission_ids: list[int]) -> None:
 _TOKEN = re.compile(r"\w+", re.UNICODE)
 
 
+_TERM = re.compile(r'"([^"]*)"|(\S+)')
+
+
 def fts_query(user_text: str) -> str | None:
-    """Turn free text into a safe FTS5 query: quoted phrases kept, words ANDed."""
-    parts: list[str] = []
-    for phrase in re.findall(r'"([^"]+)"', user_text):
-        toks = _TOKEN.findall(phrase)
-        if toks:
-            parts.append('"' + " ".join(toks) + '"')
-    rest = re.sub(r'"[^"]*"', " ", user_text)
-    for tok in _TOKEN.findall(rest)[:20]:
-        parts.append(f'"{tok}"*')
-    return " AND ".join(parts) if parts else None
+    """Turn free text into a safe FTS5 query.
+
+    * words match as prefixes (``engine`` finds "engines"), all words must match;
+    * ``"exact phrase"`` matches the phrase;
+    * ``OR`` (upper case) between terms matches either: ``fire OR smoke``.
+    Every token is quoted, so user input can never inject FTS5 syntax.
+    """
+    groups: list[list[str]] = []
+    join_next = False
+    for m in _TERM.finditer(user_text[:500]):
+        phrase, word = m.group(1), m.group(2)
+        if word == "OR":
+            join_next = bool(groups)
+            continue
+        toks = _TOKEN.findall(phrase if phrase is not None else word)
+        if not toks:
+            continue
+        if phrase is None and len(toks) == 1:
+            term = f'"{toks[0]}"*'
+        else:
+            term = '"' + " ".join(toks) + '"'
+        if join_next and groups:
+            groups[-1].append(term)
+        else:
+            groups.append([term])
+        join_next = False
+        if sum(len(g) for g in groups) >= 20:
+            break
+    if not groups:
+        return None
+    return " AND ".join(g[0] if len(g) == 1 else "(" + " OR ".join(g) + ")" for g in groups)
 
 
 def _parse_dt(value: Any) -> datetime | None:
@@ -162,7 +186,9 @@ def build_query(f: Filters, allowed_talkgroups: set[int] | None) -> Select:
     if f.radio_ids:
         conds.append(Transmission.source_radio_id.in_(f.radio_ids))
     if f.radio:
-        alias_match = select(Radio.id).where(Radio.alias.ilike(f"%{_like_escape(f.radio)}%", escape="\\"))
+        like = f"%{_like_escape(f.radio)}%"
+        alias_match = select(Radio.id).where(or_(Radio.alias.ilike(like, escape="\\"),
+                                                 Radio.source_alias.ilike(like, escape="\\")))
         if f.radio.isdigit():
             conds.append(or_(Transmission.source_radio_id == int(f.radio), Transmission.radio_pk.in_(alias_match)))
         else:

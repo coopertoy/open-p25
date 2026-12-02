@@ -259,3 +259,78 @@ audio { height: 30px; max-width: 100%; }
 @media (max-width: 700px) { .detail-grid { grid-template-columns: 1fr; } }
 pre.json { background: var(--panel-2); border: 1px solid var(--border); padding: 8px; overflow: auto; max-height: 260px; font-size: 11px; margin: 0; }
 .secret-box { font-family: var(--mono); background: var(--panel-2); border: 1px dashed var(--border-strong); padding: 8px; word-break: break-all; user-select: all; }
+
+/* ---------- phone layout ---------- */
+.status { overflow-wrap: anywhere; }
+.status .dot { flex: none; }
+.badge-link { cursor: pointer; font: inherit; font-size: 11px; background: none; }
+.badge-link:hover { background: var(--row-hover); }
+.wrap-anywhere { overflow-wrap: anywhere; }
+.show-mobile { display: none !important; }
+@media (max-width: 760px) {
+  .show-mobile { display: revert !important; }
+  .btn.show-mobile, .tg-toggle.show-mobile { display: inline-flex !important; }
+  div.show-mobile { display: block !important; }
+
+  /* bigger touch targets; 16px inputs stop iOS zooming on focus */
+  .btn { min-height: 36px; }
+  .btn.small { min-height: 32px; padding: 3px 10px; font-size: 13px; }
+  input, select, textarea { font-size: 16px; }
+  .main { padding: 8px; }
+
+  /* scanner: collapsible talkgroup list, now-playing stays near the top */
+  .tg-toggle { width: 100%; justify-content: space-between; font-weight: 600; }
+  .scanner .side.collapsed { max-height: none; }
+  .scanner .side.collapsed .tg-list,
+  .scanner .side.collapsed .side-head > :not(.tg-toggle) { display: none; }
+  .scanner .side { max-height: 45vh; }
+  .scanner .tg-item { padding: 7px 12px; }
+  .scanner .tg-item input { width: 18px; height: 18px; }
+  .scanner .statusbar { flex-wrap: wrap; gap: 4px 12px; }
+  .mobile-transcript { margin-top: 2px; white-space: normal; }
+
+  /* wide tables scroll sideways inside their panel instead of being cut off */
+  .panel > .panel-body:has(table.data):not(:has(form.filters)), .table-wrap, .scanner .history {
+    overflow-x: auto; -webkit-overflow-scrolling: touch;
+  }
+  table.data td.transcript { max-width: none; }
+  table.data th, table.data td { padding: 6px 8px; }
+
+  /* tab rows scroll sideways rather than spilling off-screen */
+  .tabs { overflow-x: auto; scrollbar-width: none; }
+  .tabs button { white-space: nowrap; flex: none; padding: 8px 12px; }
+
+  /* label/value lists stack so long values wrap */
+  .kv { grid-template-columns: 1fr; gap: 0; }
+  .kv > dt { margin-top: 8px; font-size: 12px; }
+
+  /* recall: filters fold away, results become cards */
+  .filters.collapsed { display: none; }
+  .filters label.field { min-width: 0; flex: 1 1 140px; }
+  .filters label.field input, .filters label.field select { width: 100%; }
+  .player-bar { flex-wrap: wrap; }
+  .player-bar audio { width: 100%; }
+  table.recall-table thead { display: none; }
+  table.recall-table, table.recall-table tbody { display: block; }
+  table.recall-table tbody tr {
+    display: grid; grid-template-columns: auto auto 1fr auto; column-gap: 10px; row-gap: 2px;
+    grid-template-areas: "chk play time dur" "chk play tg radio" "chk play tx tx" "chk play flags flags";
+    padding: 10px; border-bottom: 1px solid var(--border);
+  }
+  table.recall-table td { border: 0; padding: 0; }
+  table.recall-table .c-chk { grid-area: chk; align-self: center; }
+  table.recall-table .c-play { grid-area: play; align-self: center; }
+  table.recall-table .c-play .btn { min-width: 40px; min-height: 40px; }
+  table.recall-table .c-time { grid-area: time; font-size: 12px; color: var(--muted); }
+  table.recall-table .c-sys { display: none; }
+  table.recall-table .c-tg { grid-area: tg; font-weight: 600; }
+  table.recall-table .c-radio { grid-area: radio; text-align: right; }
+  table.recall-table .c-dur { grid-area: dur; font-size: 12px; color: var(--muted); }
+  table.recall-table .c-tx { grid-area: tx; }
+  table.recall-table .c-flags { grid-area: flags; }
+  table.recall-table .c-flags:empty { display: none; }
+
+  /* dialogs use the whole screen */
+  .modal-backdrop { padding: 0; }
+  .modal, .modal.wide { width: 100%; min-height: 100%; border-radius: 0; border: 0; }
+}

@@ -23,6 +23,7 @@ export default function Scanner({ device = false }: { device?: boolean }) {
   const [cfg, setCfg] = useState<Config | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<number[]>([]);
+  const [tgOpen, setTgOpen] = useState<boolean | null>(null); // null = automatic (open until something is selected)
   const [profileId, setProfileId] = useState<number | null>(null);
   const [history, setHistory] = useState<Transmission[]>([]);
   const [current, setCurrent] = useState<Transmission | null>(null);
@@ -224,13 +225,17 @@ export default function Scanner({ device = false }: { device?: boolean }) {
   if (!cfg) return <div className="main muted">Loading scanner…</div>;
 
   const sel = new Set(selected);
+  const listOpen = tgOpen ?? selected.length === 0;
   const connText = conn === "open" ? "Connected" : conn === "connecting" ? "Connecting…" : "Disconnected — reconnecting";
 
   return (
     <div className="scanner">
       <audio ref={audioRef} onEnded={playNext} onError={() => window.setTimeout(playNext, 300)} preload="auto" />
-      <div className="side">
+      <div className={"side" + (listOpen ? "" : " collapsed")}>
         <div className="side-head">
+          <button type="button" className="btn tg-toggle show-mobile" aria-expanded={listOpen} onClick={() => setTgOpen(!listOpen)}>
+            <span>Talkgroups · {selected.length} of {cfg.talkgroups.length}</span><span aria-hidden>{listOpen ? "▲" : "▼"}</span>
+          </button>
           {cfg.profiles.length > 0 && (
             <label className="field">Profile
               <select value={profileId ?? ""} onChange={(e) => chooseProfile(e.target.value ? Number(e.target.value) : null)}>
@@ -246,7 +251,7 @@ export default function Scanner({ device = false }: { device?: boolean }) {
               <button className="btn small" onClick={() => { setProfileId(null); setSelected([]); }}>None</button>
             </div>
           )}
-          <div className="small muted">{selected.length} of {cfg.talkgroups.length} talkgroups monitored</div>
+          <div className="small muted hide-mobile">{selected.length} of {cfg.talkgroups.length} talkgroups monitored</div>
         </div>
         <div className="tg-list">
           {cfg.talkgroups.length === 0 && <div className="empty">No talkgroups are assigned to this account. Ask your administrator.</div>}
@@ -293,7 +298,8 @@ export default function Scanner({ device = false }: { device?: boolean }) {
               {history.map((t) => (
                 <tr key={t.id} className={current?.id === t.id ? "active" : ""}>
                   <td className="nowrap mono">{fmtTime(t.started_at, false)}</td>
-                  <td>{t.talkgroup}{t.paging?.length ? <span className="badge warn" style={{ marginLeft: 6 }}>Page</span> : null}</td>
+                  <td>{t.talkgroup}{t.paging?.length ? <span className="badge warn" style={{ marginLeft: 6 }}>Page</span> : null}
+                    {t.transcript && <div className="show-mobile small muted mobile-transcript">{t.transcript}</div>}</td>
                   <td className="nowrap">{radioLabel(t)}</td>
                   <td className="right nowrap">{fmtDur(t.duration_ms)}</td>
                   <td className="transcript hide-mobile">{t.transcript || <span className="muted">—</span>}</td>

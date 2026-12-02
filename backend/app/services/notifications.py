@@ -94,6 +94,7 @@ def _push(event_id: int, user_ids: list[int], payload: dict) -> None:
             db.delete(s)
         ev = db.get(NotificationEvent, event_id)
         if ev:
+            # "sent" = accepted by the browser vendor's push service, not confirmed delivered to the device
             ev.push_sent, ev.push_failed = sent, failed
 
 

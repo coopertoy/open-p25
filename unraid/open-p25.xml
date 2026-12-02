@@ -16,5 +16,6 @@
   <Config Name="Backups" Target="/backups" Default="/mnt/user/backups/open-p25" Mode="rw" Description="Database backup destination. Set Admin, Storage, Backup destination to /backups" Type="Path" Display="always" Required="false" Mask="false">/mnt/user/backups/open-p25</Config>
   <Config Name="Initial admin username" Target="OPEN_P25_ADMIN_USERNAME" Default="admin" Mode="" Description="Only used when the database is first created" Type="Variable" Display="advanced" Required="false" Mask="false">admin</Config>
   <Config Name="Initial admin password" Target="OPEN_P25_ADMIN_PASSWORD" Default="" Mode="" Description="Leave empty to have a random password written to /data/INITIAL_ADMIN_PASSWORD.txt" Type="Variable" Display="advanced" Required="false" Mask="true"></Config>
+  <Config Name="Trusted proxies" Target="OPEN_P25_TRUSTED_PROXIES" Default="127.0.0.1,::1,172.16.0.0/12" Mode="" Description="Addresses allowed to set X-Forwarded-For (cloudflared / reverse proxy). Add your proxy's LAN IP if it is not on a Docker bridge network" Type="Variable" Display="advanced" Required="false" Mask="false">127.0.0.1,::1,172.16.0.0/12</Config>
   <Config Name="Timezone" Target="TZ" Default="America/Chicago" Mode="" Description="Container timezone (logs)" Type="Variable" Display="advanced" Required="false" Mask="false">America/Chicago</Config>
 </Container>
