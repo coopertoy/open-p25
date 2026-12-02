@@ -1,0 +1,19 @@
+# Example deployment. On Unraid you can use this with the Compose Manager plugin
+# or create the container from the template in unraid/open-p25.xml.
+services:
+  open-p25:
+    image: open-p25:latest
+    build: .
+    container_name: open-p25
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # Only used the very first time the database is created:
+      OPEN_P25_ADMIN_USERNAME: admin
+      # OPEN_P25_ADMIN_PASSWORD: change-me   # omit to have a random password written to /data/INITIAL_ADMIN_PASSWORD.txt
+      TZ: America/Chicago
+    volumes:
+      - /mnt/user/appdata/open-p25:/data          # database, settings, exports
+      - /mnt/user/recordings/open-p25:/recordings # original audio (set Recordings directory to /recordings in the admin panel)
+      - /mnt/user/backups/open-p25:/backups       # backup destination (set in the admin panel)
