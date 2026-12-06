@@ -1,0 +1,24 @@
+# Optional overlay: run Open-P25 behind a Cloudflare Tunnel.
+#
+#   1. Create a tunnel in Cloudflare Zero Trust (Networks -> Tunnels) and copy its token.
+#   2. Put it in a .env file next to this file:  CLOUDFLARE_TUNNEL_TOKEN=eyJ...
+#   3. docker compose -f docker-compose.yml -f docker-compose.cloudflare.yml up -d
+#
+# In the tunnel's Public Hostname, set the service to http://open-p25:8000.
+# See docs/CLOUDFLARE_TUNNEL.md for locking access down with Cloudflare Access.
+services:
+  open-p25:
+    # Only publish the port on the LAN address SDRTrunk uses (or remove `ports`
+    # entirely if SDRTrunk also goes through the tunnel). Replace 192.168.1.10.
+    ports: !override
+      - "192.168.1.10:8000:8000"
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: open-p25-cloudflared
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN in .env}
+    depends_on:
+      - open-p25
