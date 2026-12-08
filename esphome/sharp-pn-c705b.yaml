@@ -1,0 +1,205 @@
+# ESPHome: Sharp PN-C705B control over RS-232C (ESP32 + MAX3232)
+#
+# Wiring (MAX3232 module powered from 3.3 V):
+#   ESP32 3V3     -> MAX3232 VCC
+#   ESP32 GND     -> MAX3232 GND
+#   ESP32 GPIO17  -> MAX3232 TXD (TTL in)
+#   ESP32 GPIO16  <- MAX3232 RXD (TTL out)
+#   MAX3232 DB9   -> monitor RS-232C IN (if nothing answers, swap pins 2/3)
+#
+# Protocol: 9600 baud, 8N1. Each command is 4 command chars + 4 parameter chars
+# (left-aligned, padded with spaces) + CR. The monitor answers "OK", "ERR",
+# or a value, followed by CR LF.
+
+substitutions:
+  name: sharp-pn-c705b
+  friendly_name: Sharp Display
+  tx_pin: GPIO17
+  rx_pin: GPIO16
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  baud_rate: 0   # keep UART0 free of log noise; logs still go over WiFi
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${name} Fallback"
+
+captive_portal:
+
+globals:
+  # Which query is awaiting an answer ("POWR", "VOLM", "MUTE", "IAVD" or "").
+  - id: pending_query
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+
+uart:
+  id: sharp_uart
+  tx_pin: ${tx_pin}
+  rx_pin: ${rx_pin}
+  baud_rate: 9600
+  data_bits: 8
+  parity: NONE
+  stop_bits: 1
+  debug:
+    direction: RX
+    dummy_receiver: true
+    after:
+      delimiter: "\r\n"
+    sequence:
+      - lambda: |-
+          UARTDebug::log_string(direction, bytes);
+          std::string resp(bytes.begin(), bytes.end());
+          // strip CR/LF/spaces
+          while (!resp.empty() && (resp.back() == '\r' || resp.back() == '\n' || resp.back() == ' '))
+            resp.pop_back();
+          std::string q = id(pending_query);
+          id(pending_query) = "";
+          if (q.empty() || resp.empty() || resp == "OK" || resp == "ERR" || resp == "WAIT")
+            return;
+          if (!isdigit((unsigned char) resp[0]))
+            return;
+          int v = atoi(resp.c_str());
+          if (q == "POWR") {
+            id(power).publish_state(v == 1);
+          } else if (q == "VOLM") {
+            if (v >= 0 && v <= 100) id(volume).publish_state(v);
+          } else if (q == "MUTE") {
+            id(mute).publish_state(v == 1);
+          } else if (q == "IAVD") {
+            if (v >= 1 && v <= 5) {
+              auto opt = id(input_select).at(v - 1);
+              if (opt.has_value()) id(input_select).publish_state(opt.value());
+            }
+          }
+
+script:
+  # Sends one command, waits for the reply. Queued so commands never overlap.
+  - id: send_cmd
+    mode: queued
+    max_runs: 10
+    parameters:
+      cmd: string
+    then:
+      - lambda: |-
+          // Remember which value a "????" query is asking for.
+          if (cmd.size() == 8 && cmd.substr(4) == "????")
+            id(pending_query) = cmd.substr(0, 4);
+          else
+            id(pending_query) = "";
+      - uart.write:
+          id: sharp_uart
+          data: !lambda |-
+            std::string s = cmd + "\r";
+            return std::vector<uint8_t>(s.begin(), s.end());
+      - delay: 400ms
+
+  - id: poll_status
+    mode: single
+    then:
+      - script.execute: { id: send_cmd, cmd: "POWR????" }
+      - script.wait: send_cmd
+      # Only POWER CONTROL works in standby, so skip the rest when off.
+      - if:
+          condition:
+            switch.is_on: power
+          then:
+            - script.execute: { id: send_cmd, cmd: "VOLM????" }
+            - script.wait: send_cmd
+            - script.execute: { id: send_cmd, cmd: "MUTE????" }
+            - script.wait: send_cmd
+            - script.execute: { id: send_cmd, cmd: "IAVD????" }
+
+interval:
+  - interval: 30s
+    then:
+      - script.execute: poll_status
+
+switch:
+  - platform: template
+    id: power
+    name: Power
+    icon: mdi:television
+    optimistic: true
+    turn_on_action:
+      - script.execute: { id: send_cmd, cmd: "POWR1   " }
+    turn_off_action:
+      - script.execute: { id: send_cmd, cmd: "POWR0   " }
+
+  - platform: template
+    id: mute
+    name: Mute
+    icon: mdi:volume-off
+    optimistic: true
+    turn_on_action:
+      - script.execute: { id: send_cmd, cmd: "MUTE1   " }
+    turn_off_action:
+      - script.execute: { id: send_cmd, cmd: "MUTE2   " }
+
+number:
+  - platform: template
+    id: volume
+    name: Volume
+    icon: mdi:volume-high
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    optimistic: true
+    set_action:
+      - script.execute:
+          id: send_cmd
+          cmd: !lambda |-
+            char buf[9];
+            snprintf(buf, sizeof(buf), "VOLM%-4d", (int) x);  // e.g. "VOLM30  "
+            return std::string(buf);
+
+select:
+  - platform: template
+    id: input_select
+    name: Input
+    icon: mdi:video-input-hdmi
+    optimistic: true
+    # Rename these to match what INPUT1..INPUT5 are on your unit;
+    # the order must stay INPUT1..INPUT5.
+    options:
+      - "Input 1"
+      - "Input 2"
+      - "Input 3"
+      - "Input 4"
+      - "Input 5"
+    set_action:
+      - script.execute:
+          id: send_cmd
+          cmd: !lambda |-
+            auto idx = id(input_select).index_of(x.c_str());
+            int n = idx.has_value() ? (int) idx.value() + 1 : 1;
+            char buf[9];
+            snprintf(buf, sizeof(buf), "IAVD%d   ", n);
+            return std::string(buf);
+
+button:
+  - platform: template
+    name: Refresh Status
+    icon: mdi:refresh
+    on_press:
+      - script.execute: poll_status
