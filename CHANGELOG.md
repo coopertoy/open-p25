@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.0
+
+**Recall playback**
+* Continuous playback now always runs **oldest to newest**, like the traffic was heard on the radio, whatever order the
+  list is sorted in. “Play results continuously” starts at the oldest matching call across all pages.
+* New **Play from here** (▶▶ on each row, and in the call details) plays that call and then every newer call in order.
+* Playback fetches calls in time order on its own, so it crosses result pages, keeps going into calls that arrive while it
+  plays, and the list follows along to the page of the call that is playing.
+* New **Newest first / Oldest first** sort switch above the results (remembered per browser, default newest first).
+* The search API takes `after_id` (a keyset cursor) and `count: false`.
+
+**Exports**
+* New export type **Combined MP3** (`combined_mp3`): every matching call joined into one MP3, oldest first, with a
+  1-second pause after each call. Calls that overlapped are played one after the other, never mixed. The ZIP contains:
+  * `radio-traffic.mp3` (mono, 16 kHz, 32 kbps, about 14 MB per hour of traffic) with an ID3 **chapter per call**
+    (date/time · talkgroup · radio);
+  * `call-index.txt` and `call-index.csv`, listing where each call starts in the MP3 (e.g. `00:03:15`) with its real date/time,
+    talkgroup, radio and transcript.
+* The **bundle** now also contains the combined MP3 and its index in `combined/`.
+* The original recordings are never changed: the combined MP3 is a new, re-encoded file. The export checks free disk
+  space first and fails with a clear message if there is not enough, or if no matching call has playable audio.
+* The MCP `create_export` tool accepts `combined_mp3`.
+
 ## 0.2.0
 
 **SDRTrunk**

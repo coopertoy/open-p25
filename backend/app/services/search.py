@@ -248,10 +248,23 @@ def run(
     offset: int = 0,
     order: str = "desc",
     count: bool = True,
+    after: tuple[datetime, int] | None = None,
 ) -> tuple[list[Transmission], int | None]:
-    from sqlalchemy import func
+    """Page through matching transmissions.
+
+    ``after`` is a keyset cursor (started_at, id): only rows strictly after it in the requested order are
+    returned. Continuous playback uses it to walk forward in time without depending on page offsets, so calls
+    that arrive while it plays are picked up too.
+    """
+    from sqlalchemy import and_, func, or_
 
     base = build_query(f, allowed)
+    if after is not None:
+        ts, tid = after
+        if order == "asc":
+            base = base.where(or_(Transmission.started_at > ts, and_(Transmission.started_at == ts, Transmission.id > tid)))
+        else:
+            base = base.where(or_(Transmission.started_at < ts, and_(Transmission.started_at == ts, Transmission.id < tid)))
     total = None
     if count:
         total = db.scalar(select(func.count()).select_from(base.with_only_columns(Transmission.id).subquery()))

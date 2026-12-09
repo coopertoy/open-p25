@@ -14,6 +14,8 @@ function activeCount(f: FilterForm): number {
 
 const EMPTY: FilterForm = { from: "", to: "", talkgroup_ids: [], radio: "", q: "", paging: false, group_id: "", case_number: "" };
 const LIMIT = 50;
+type Order = "desc" | "asc";
+const ORDER_KEY = "op25.recall.order";
 
 function toApi(f: FilterForm, extra: Record<string, any> = {}) {
   return {
@@ -46,16 +48,21 @@ export default function Recall() {
   const [continuous, setContinuous] = useState(false);
   const [showGroup, setShowGroup] = useState(false);
   const [exportsOpen, setExportsOpen] = useState(false);
+  const [order, setOrderState] = useState<Order>(() => (localStorage.getItem(ORDER_KEY) === "asc" ? "asc" : "desc"));
   const audioRef = useRef<HTMLAudioElement>(null);
-  const contRef = useRef({ continuous: false, items: [] as Transmission[], offset: 0, total: 0 });
+  // what is on screen, for continuous playback to follow along
+  const viewRef = useRef({ items: [] as Transmission[], offset: 0, total: 0, order: "desc" as Order });
+  // continuous playback always walks forward in time (oldest -> newest), whatever the list order is.
+  // It fetches its own chronological batches with a keyset cursor, so it never depends on the page shown.
+  const contRef = useRef({ on: false, run: 0, filters: {} as Record<string, any>, queue: [] as Transmission[], cursor: null as number | null, current: null as Transmission | null });
 
   const loadOpts = useCallback(() => get("/api/recall/options").then(setOpts).catch(() => {}), []);
   useEffect(() => { loadOpts(); }, [loadOpts]);
 
-  const search = useCallback(async (f: FilterForm, off: number) => {
+  const search = useCallback(async (f: FilterForm, off: number, ord: Order) => {
     setLoading(true);
     try {
-      const r = await post<{ total: number; items: Transmission[] }>("/api/recall/search", { filters: toApi(f), limit: LIMIT, offset: off });
+      const r = await post<{ total: number; items: Transmission[] }>("/api/recall/search", { filters: toApi(f), limit: LIMIT, offset: off, order: ord });
       setData(r);
       return r;
     } catch (e: any) {
@@ -65,12 +72,15 @@ export default function Recall() {
     }
   }, [toast]);
 
-  useEffect(() => { search(applied, offset); }, [applied, offset, search]);
-  useEffect(() => { contRef.current = { continuous, items: data.items, offset, total: data.total ?? 0 }; }, [continuous, data, offset]);
+  const refresh = () => search(applied, offset, order);
+  useEffect(() => { search(applied, offset, order); }, [applied, offset, order, search]);
+  useEffect(() => { viewRef.current = { items: data.items, offset, total: data.total ?? 0, order }; }, [data, offset, order]);
 
-  function apply() { setOffset(0); setSelected(new Set()); setApplied(form); if (narrow()) setFiltersOpen(false); }
-  function reset() { setForm(EMPTY); setOffset(0); setApplied(EMPTY); }
+  function setOrder(o: Order) { if (o === order) return; localStorage.setItem(ORDER_KEY, o); setOffset(0); setOrderState(o); }
+  function apply() { stopContinuous(); setOffset(0); setSelected(new Set()); setApplied(form); if (narrow()) setFiltersOpen(false); }
+  function reset() { stopContinuous(); setForm(EMPTY); setOffset(0); setApplied(EMPTY); }
   function showGroupOnly(groupId: number) {
+    stopContinuous();
     const f = { ...EMPTY, group_id: String(groupId) };
     setForm(f); setOffset(0); setSelected(new Set()); setApplied(f);
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -79,37 +89,88 @@ export default function Recall() {
   const narrow = () => window.matchMedia("(max-width: 760px)").matches;
 
   function play(t: Transmission) {
+    contRef.current.current = t;
     setPlaying(t);
     const a = audioRef.current;
     if (a && t.audio_url) { a.src = t.audio_url; a.play().catch(() => {}); }
   }
 
-  async function onEnded() {
+  /** Play one call on its own (leaves continuous mode). */
+  function playOne(t: Transmission) { stopContinuous(); play(t); }
+
+  function stopContinuous() {
     const c = contRef.current;
-    if (!c.continuous || !playing) return;
-    // results are newest-first on screen; continuous playback moves forward in the list
-    const idx = c.items.findIndex((x) => x.id === playing.id);
-    if (idx >= 0 && idx < c.items.length - 1) { play(c.items[idx + 1]); return; }
-    if (c.offset + LIMIT < c.total) {
-      const next = c.offset + LIMIT;
-      setOffset(next);
-      const r = await search(applied, next);
-      if (r && r.items.length) play(r.items[0]);
-    } else {
-      setContinuous(false);
-      toast("Reached the end of the results.");
-    }
+    c.on = false; c.run++; c.queue = []; c.cursor = null;
+    setContinuous(false);
   }
 
-  function startContinuous() {
-    setContinuous(true);
-    contRef.current.continuous = true;
-    if (data.items.length) play(data.items[0]);
+  /** Next chronological batch after the cursor (or the oldest calls when there is no cursor). */
+  async function fetchForward(run: number): Promise<boolean> {
+    const c = contRef.current;
+    const r = await post<{ items: Transmission[] }>("/api/recall/search",
+      { filters: c.filters, order: "asc", limit: LIMIT, count: false, after_id: c.cursor ?? undefined });
+    if (run !== c.run) return false; // stopped or restarted meanwhile
+    if (r.items.length) c.cursor = r.items[r.items.length - 1].id;
+    c.queue.push(...r.items.filter((x) => x.audio_url));
+    return r.items.length > 0;
   }
+
+  /** Keep the list showing the call that is playing when playback runs off the current page. */
+  function follow(prev: Transmission | null, next: Transmission) {
+    const v = viewRef.current;
+    if (v.items.some((x) => x.id === next.id)) return;
+    if (!prev || !v.items.some((x) => x.id === prev.id)) return; // user is browsing elsewhere; leave them be
+    if (v.order === "asc") { if (v.offset + LIMIT < v.total) setOffset(v.offset + LIMIT); else refresh(); }
+    else if (v.offset > 0) setOffset(Math.max(0, v.offset - LIMIT));
+    else refresh(); // newest page: pick up calls that arrived while playing
+  }
+
+  async function playNext() {
+    const c = contRef.current;
+    const run = c.run;
+    try {
+      while (!c.queue.length) {
+        if (!(await fetchForward(run))) {
+          if (run === c.run) { stopContinuous(); toast("Reached the newest call."); }
+          return;
+        }
+      }
+    } catch (e: any) {
+      if (run === c.run) { stopContinuous(); toast(e.message, "err"); }
+      return;
+    }
+    if (run !== c.run) return;
+    const prev = c.current;
+    const next = c.queue.shift()!;
+    play(next);
+    follow(prev, next);
+  }
+
+  /** Continuous playback, oldest to newest: from the oldest matching call, or forward from `from`. */
+  function startContinuous(from?: Transmission) {
+    stopContinuous();
+    const c = contRef.current;
+    c.on = true; c.filters = toApi(applied);
+    setContinuous(true);
+    if (from) {
+      c.cursor = from.id;
+      if (from.audio_url) { play(from); return; }
+      playNext();
+      return;
+    }
+    // show the start of the timeline: first page when oldest-first, last page when newest-first
+    const v = viewRef.current;
+    if (v.order === "asc") setOffset(0);
+    else if (v.total > LIMIT) setOffset(Math.floor((v.total - 1) / LIMIT) * LIMIT);
+    c.current = null;
+    playNext();
+  }
+
+  function onEnded() { if (contRef.current.on) playNext(); }
 
   async function protect(on: boolean) {
     await run(() => post("/api/admin/recordings/protect", { transmission_ids: [...selected], protected: on }), on ? "Recordings protected" : "Protection removed");
-    search(applied, offset);
+    refresh();
   }
 
   const tgLabel = (t: Talkgroup) => `${t.name} (${t.tgid})`;
@@ -146,13 +207,13 @@ export default function Recall() {
 
       <div className="panel">
         <div className="player-bar">
-          <audio ref={audioRef} controls onEnded={onEnded} preload="none" />
+          <audio ref={audioRef} controls onEnded={onEnded} onError={() => { if (contRef.current.on && contRef.current.current) playNext(); }} preload="none" />
           <div className="grow small">
-            {playing ? <><b>{playing.talkgroup}</b> · {radioLabel(playing)} · {fmtTime(playing.started_at)}</> : <span className="muted">Select a recording to play.</span>}
+            {playing ? <>{continuous && <span className="badge accent">Continuous ▸ newer</span>} <b>{playing.talkgroup}</b> · {radioLabel(playing)} · {fmtTime(playing.started_at)}</> : <span className="muted">Select a recording to play.</span>}
           </div>
           {continuous
-            ? <button className="btn" onClick={() => { setContinuous(false); audioRef.current?.pause(); }}>Stop continuous play</button>
-            : <button className="btn" disabled={!data.items.length} onClick={startContinuous}>Play results continuously</button>}
+            ? <button className="btn" onClick={() => { stopContinuous(); audioRef.current?.pause(); }}>Stop continuous play</button>
+            : <button className="btn" disabled={!data.items.length} onClick={() => startContinuous()} title="Plays every matching call from the oldest to the newest, the way it was heard on the radio">Play results continuously</button>}
           <button className="btn" onClick={() => setExportsOpen(true)}>Export…</button>
         </div>
         {isAdmin && selected.size > 0 && (
@@ -164,6 +225,15 @@ export default function Recall() {
             <button className="btn small" onClick={() => setSelected(new Set())}>Clear selection</button>
           </div>
         )}
+        <div className="results-bar small">
+          <span className="muted">{data.total === null ? "" : `${data.total.toLocaleString()} result${data.total === 1 ? "" : "s"}`}</span>
+          <span className="spacer" />
+          <span className="muted">Sort</span>
+          <div className="seg" role="group" aria-label="Sort order">
+            <button type="button" className={order === "desc" ? "on" : ""} aria-pressed={order === "desc"} onClick={() => setOrder("desc")}>Newest first</button>
+            <button type="button" className={order === "asc" ? "on" : ""} aria-pressed={order === "asc"} onClick={() => setOrder("asc")}>Oldest first</button>
+          </div>
+        </div>
         <div className="table-wrap">
           <table className="data recall-table">
             <thead>
@@ -171,14 +241,17 @@ export default function Recall() {
                 {isAdmin && <th style={{ width: 24 }}><input type="checkbox" aria-label="Select page"
                   checked={data.items.length > 0 && data.items.every((i) => selected.has(i.id))}
                   onChange={(e) => { const s = new Set(selected); data.items.forEach((i) => (e.target.checked ? s.add(i.id) : s.delete(i.id))); setSelected(s); }} /></th>}
-                <th style={{ width: 40 }}></th><th>Time</th><th>System</th><th>Talkgroup</th><th>Radio</th><th className="right">Dur.</th><th>Transcript</th><th>Flags</th>
+                <th style={{ width: 76 }}></th><th>Time</th><th>System</th><th>Talkgroup</th><th>Radio</th><th className="right">Dur.</th><th>Transcript</th><th>Flags</th>
               </tr>
             </thead>
             <tbody>
               {data.items.map((t) => (
                 <tr key={t.id} className={"clickable" + (playing?.id === t.id ? " active" : "")} onClick={() => setDetail(t.id)}>
                   {isAdmin && <td className="c-chk" onClick={(e) => e.stopPropagation()}><input type="checkbox" checked={selected.has(t.id)} onChange={() => { const s = new Set(selected); s.has(t.id) ? s.delete(t.id) : s.add(t.id); setSelected(s); }} /></td>}
-                  <td className="c-play" onClick={(e) => e.stopPropagation()}><button className="btn small" disabled={!t.audio_url} onClick={() => play(t)} aria-label="Play">▶</button></td>
+                  <td className="c-play" onClick={(e) => e.stopPropagation()}><div className="play-btns">
+                    <button className="btn small" disabled={!t.audio_url} onClick={() => playOne(t)} aria-label="Play" title="Play this call">▶</button>
+                    <button className="btn small" onClick={() => startContinuous(t)} aria-label="Play from here" title="Play from here: this call, then every newer call in order">▶▶</button>
+                  </div></td>
                   <td className="c-time nowrap mono">{fmtTime(t.started_at)}</td>
                   <td className="c-sys nowrap">{t.system}</td>
                   <td className="c-tg">{t.talkgroup}{t.talkgroup !== String(t.tgid) && <span className="muted small"> {t.tgid}</span>}</td>
@@ -200,14 +273,14 @@ export default function Recall() {
         <Pager total={data.total} limit={LIMIT} offset={offset} onChange={setOffset} />
       </div>
 
-      {detail !== null && <TransmissionDetail id={detail} isAdmin={isAdmin} onShowGroup={(gid) => { setDetail(null); showGroupOnly(gid); }} onClose={() => setDetail(null)} onChanged={() => search(applied, offset)} onPlay={play} />}
-      {showGroup && <AddToGroup ids={[...selected]} groups={opts?.groups || []} onClose={() => setShowGroup(false)} onDone={() => { setShowGroup(false); loadOpts(); search(applied, offset); }} />}
+      {detail !== null && <TransmissionDetail id={detail} isAdmin={isAdmin} onShowGroup={(gid) => { setDetail(null); showGroupOnly(gid); }} onClose={() => setDetail(null)} onChanged={refresh} onPlay={playOne} onPlayFrom={(t) => { setDetail(null); startContinuous(t); }} />}
+      {showGroup && <AddToGroup ids={[...selected]} groups={opts?.groups || []} onClose={() => setShowGroup(false)} onDone={() => { setShowGroup(false); loadOpts(); refresh(); }} />}
       {exportsOpen && <ExportDialog filters={toApi(applied)} selected={[...selected]} onClose={() => setExportsOpen(false)} />}
     </div>
   );
 }
 
-function TransmissionDetail({ id, isAdmin, onShowGroup, onClose, onChanged, onPlay }: { id: number; isAdmin: boolean; onShowGroup: (groupId: number) => void; onClose: () => void; onChanged: () => void; onPlay: (t: Transmission) => void }) {
+function TransmissionDetail({ id, isAdmin, onShowGroup, onClose, onChanged, onPlay, onPlayFrom }: { id: number; isAdmin: boolean; onShowGroup: (groupId: number) => void; onClose: () => void; onChanged: () => void; onPlay: (t: Transmission) => void; onPlayFrom: (t: Transmission) => void }) {
   const [d, setD] = useState<any>(null);
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState("");
@@ -220,6 +293,7 @@ function TransmissionDetail({ id, isAdmin, onShowGroup, onClose, onChanged, onPl
       {d.audio_url && <a className="btn" href={`${d.audio_url}?download=1`}>Download original audio</a>}
       {isAdmin && <button className="btn" disabled={busy} onClick={async () => { await run(() => post("/api/admin/recordings/protect", { transmission_ids: [d.id], protected: !d.protected }), d.protected ? "Unprotected" : "Protected"); load(); onChanged(); }}>{d.protected ? "Unprotect" : "Protect recording"}</button>}
       {isAdmin && <button className="btn" disabled={busy} onClick={async () => { const r = await run(() => post(`/api/admin/transmissions/${d.id}/detect-tones`)); if (r) { load(); onChanged(); } }}>Re-run tone detection</button>}
+      <button className="btn" onClick={() => onPlayFrom(d)} title="This call, then every newer call in order">Play from here</button>
       <button className="btn primary" onClick={() => onPlay(d)}>Play</button>
     </>}>
       <div className="detail-grid">
@@ -334,7 +408,8 @@ export function ExportDialog({ filters, selected, onClose }: { filters: Record<s
             <option value="pdf">PDF incident log</option>
             <option value="xlsx">Excel spreadsheet (full dataset)</option>
             <option value="audio">Original audio (ZIP with manifest)</option>
-            <option value="bundle">Bundle: PDF + Excel + original audio (ZIP)</option>
+            <option value="combined_mp3">Combined MP3, oldest → newest + call index</option>
+            <option value="bundle">Bundle: PDF + Excel + audio + combined MP3</option>
           </select>
         </label>
         <label className="field">Records
@@ -347,7 +422,9 @@ export function ExportDialog({ filters, selected, onClose }: { filters: Record<s
       </div>
       <div className="row" style={{ margin: "10px 0" }}>
         <button className="btn primary" disabled={busy} onClick={create}>Create export</button>
-        <span className="small muted">Exports include exact timestamps. Audio files are byte-identical copies of the originals.</span>
+        <span className="small muted">{kind === "combined_mp3" || kind === "bundle"
+          ? "The combined MP3 plays every call oldest to newest with a 1-second pause after each, has a chapter per call, and comes with an index of where each call starts. Original audio is never changed."
+          : "Exports include exact timestamps. Audio files are byte-identical copies of the originals."}</span>
       </div>
       <table className="data">
         <thead><tr><th>Requested</th><th>Format</th><th>Status</th><th className="right">Rows</th><th className="right">Size</th><th></th></tr></thead>
@@ -355,7 +432,7 @@ export function ExportDialog({ filters, selected, onClose }: { filters: Record<s
           {jobs.map((j) => (
             <tr key={j.id}>
               <td className="nowrap">{fmtTime(j.created_at)}</td>
-              <td>{j.kind.toUpperCase()}</td>
+              <td>{exportKindLabel(j.kind)}</td>
               <td>{j.status === "failed" ? <span className="err" title={j.error}>Failed: {j.error}</span> : j.status}</td>
               <td className="right">{j.row_count ?? "—"}</td>
               <td className="right">{fmtBytes(j.size_bytes)}</td>
@@ -368,3 +445,6 @@ export function ExportDialog({ filters, selected, onClose }: { filters: Record<s
     </Modal>
   );
 }
+
+const KIND_LABELS: Record<string, string> = { pdf: "PDF", xlsx: "Excel", audio: "Audio ZIP", combined_mp3: "Combined MP3", bundle: "Bundle" };
+export function exportKindLabel(kind: string): string { return KIND_LABELS[kind] || kind.toUpperCase(); }

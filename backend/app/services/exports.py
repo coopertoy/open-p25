@@ -1,10 +1,12 @@
-"""PDF / Excel / original-audio exports honouring combined Recall filters."""
+"""PDF / Excel / original-audio / combined-MP3 exports honouring combined Recall filters."""
 from __future__ import annotations
 
 import csv
 import io
 import json
 import logging
+import shutil
+import subprocess
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -24,7 +26,13 @@ from . import search
 log = logging.getLogger("open_p25.exports")
 _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="export")
 MAX_ROWS = 50000
-KINDS = {"pdf", "xlsx", "audio", "bundle"}
+KINDS = {"pdf", "xlsx", "audio", "combined_mp3", "bundle"}
+
+# Combined MP3: every call decoded to one mono stream, oldest first, with a fixed pause after each call.
+COMBINED_RATE = 16000          # Hz; P25 voice is 8 kHz, so this loses nothing
+COMBINED_BITRATE = "32k"       # ~14 MB per hour of traffic
+COMBINED_GAP_MS = 1000
+_BYTES_PER_MS = COMBINED_RATE * 2 // 1000  # s16le mono
 
 
 def _tz() -> ZoneInfo:
@@ -320,6 +328,248 @@ def write_audio_zip(zf: zipfile.ZipFile, rows: list[dict]) -> list[str]:
     return missing
 
 
+# ------------------------------------------------------------ combined MP3
+class NoAudioError(Exception):
+    pass
+
+
+def _clock(ms: int) -> str:
+    s = ms // 1000
+    return f"{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}"
+
+
+def _meta_escape(text: str) -> str:
+    out = []
+    for ch in text:
+        if ch in "=;#\\":
+            out.append("\\" + ch)
+        elif ch in "\r\n":
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _radio_label(r: dict) -> str:
+    alias = r.get("radio_alias") or r.get("talker_alias")
+    rid = r.get("radio_id")
+    if alias and rid:
+        return f"{alias} ({rid})"
+    return str(alias or rid or "Unknown radio")
+
+
+def _chapter_title(r: dict) -> str:
+    return f"{r['timestamp_local']} · {r['talkgroup_name']} · {_radio_label(r)}"
+
+
+def _check_space(rows: list[dict], workdir: Path) -> None:
+    from . import storage
+
+    est_ms = sum(int((r.get("duration_seconds") or 0) * 1000) + COMBINED_GAP_MS for r in rows if r.get("_path"))
+    # encoded twice (encode, then add chapters) plus slack
+    need = int(est_ms / 1000 * 32000 / 8 * 2.2) + 5 * 1024 * 1024
+    free, _total = storage.free_space(workdir)
+    if free - need < storage.min_free_bytes():
+        raise OSError(
+            f"Not enough free disk space for the combined MP3 (needs about {need // (1024 * 1024)} MB plus the "
+            "storage reserve). Narrow the filters or free up space."
+        )
+
+
+def write_combined_mp3(rows: list[dict], title: str, out: Path) -> tuple[list[dict], list[str]]:
+    """Decode every call (oldest first, as given) into one MP3 with a pause after each call.
+
+    Returns (index entries, missing transmission ids). Each index entry carries the call's offset in the MP3.
+    The originals are only read. Overlapping calls are played one after the other, never mixed.
+    """
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg is not installed")
+    work = out.with_suffix(".work.mp3")
+    meta_path = out.with_suffix(".chapters.txt")
+    _check_space(rows, out.parent)
+    enc = subprocess.Popen(
+        ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "s16le", "-ar", str(COMBINED_RATE), "-ac", "1",
+         "-i", "pipe:0", "-c:a", "libmp3lame", "-b:a", COMBINED_BITRATE, str(work)],
+        stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    gap = b"\x00" * (COMBINED_GAP_MS * _BYTES_PER_MS)
+    index: list[dict] = []
+    missing: list[str] = []
+    pos_bytes = 0
+    try:
+        for r in rows:
+            if not r.get("_path") or not Path(r["_path"]).is_file():
+                missing.append(str(r["id"]))
+                continue
+            dec = subprocess.run(
+                ["ffmpeg", "-v", "error", "-nostdin", "-i", r["_path"], "-ac", "1", "-ar", str(COMBINED_RATE),
+                 "-f", "s16le", "pipe:1"],
+                capture_output=True, timeout=300, check=False,
+            )
+            pcm = dec.stdout
+            if dec.returncode != 0 or not pcm:
+                log.warning("combined mp3: could not decode transmission %s: %s", r["id"],
+                            dec.stderr.decode(errors="replace")[:200])
+                missing.append(str(r["id"]))
+                continue
+            if len(pcm) % 2:
+                pcm = pcm[:-1]
+            start_ms = pos_bytes // _BYTES_PER_MS
+            enc.stdin.write(pcm)
+            enc.stdin.write(gap)
+            pos_bytes += len(pcm) + len(gap)
+            index.append({**{k: v for k, v in r.items() if not k.startswith("_")},
+                          "offset_ms": start_ms, "length_ms": len(pcm) // _BYTES_PER_MS})
+        enc.stdin.close()
+        err = enc.stderr.read()
+        if enc.wait() != 0:
+            raise RuntimeError("MP3 encoding failed: " + err.decode(errors="replace")[:300])
+        if not index:
+            raise NoAudioError("None of the matching transmissions have playable audio.")
+
+        # second pass: copy the audio as-is and add ID3 chapters (one per call)
+        lines = [";FFMETADATA1", f"title={_meta_escape(title)}", "artist=Open-P25", ""]
+        for i, e in enumerate(index):
+            end = index[i + 1]["offset_ms"] if i + 1 < len(index) else pos_bytes // _BYTES_PER_MS
+            lines += ["[CHAPTER]", "TIMEBASE=1/1000", f"START={e['offset_ms']}", f"END={end}",
+                      f"title={_meta_escape(_chapter_title(e))}", ""]
+        meta_path.write_text("\n".join(lines), encoding="utf-8")
+        mux = subprocess.run(
+            ["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(work), "-f", "ffmetadata", "-i", str(meta_path),
+             "-map", "0:a", "-map_metadata", "1", "-map_chapters", "1", "-c", "copy", "-id3v2_version", "3",
+             "-write_xing", "1", str(out)],
+            capture_output=True, timeout=3600, check=False,
+        )
+        if mux.returncode != 0:
+            raise RuntimeError("Adding chapter markers failed: " + mux.stderr.decode(errors="replace")[:300])
+        return index, missing
+    except BaseException:
+        if enc.poll() is None:
+            enc.kill()
+            enc.wait()
+        out.unlink(missing_ok=True)
+        raise
+    finally:
+        work.unlink(missing_ok=True)
+        meta_path.unlink(missing_ok=True)
+
+
+INDEX_COLUMNS = [
+    ("offset", "Offset in MP3"),
+    ("offset_seconds", "Offset (s)"),
+    ("timestamp_local", "Timestamp (local)"),
+    ("timestamp_utc", "Timestamp (UTC)"),
+    ("system", "System"),
+    ("talkgroup_id", "Talkgroup ID"),
+    ("talkgroup_name", "Talkgroup Name"),
+    ("radio_id", "Radio ID"),
+    ("radio_alias", "Radio Alias"),
+    ("talker_alias", "Talker Alias (source)"),
+    ("duration_seconds", "Duration (s)"),
+    ("transcript", "Transcript"),
+    ("id", "Transmission ID"),
+]
+
+
+def write_combined_index(zf: zipfile.ZipFile, folder: str, mp3_name: str, index: list[dict], missing: list[str],
+                         title: str, meta: list[tuple[str, str]]) -> None:
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow([h for _, h in INDEX_COLUMNS])
+    for e in index:
+        row = {**e, "offset": _clock(e["offset_ms"]), "offset_seconds": f"{e['offset_ms'] / 1000:.1f}"}
+        w.writerow([row.get(k, "") for k, _ in INDEX_COLUMNS])
+    zf.writestr(f"{folder}call-index.csv", buf.getvalue())
+
+    total_ms = (index[-1]["offset_ms"] + index[-1]["length_ms"]) if index else 0
+    lines = [title, "=" * len(title), "",
+             f"{mp3_name}: {len(index)} calls, {_clock(total_ms)} long, oldest first,",
+             f"with a {COMBINED_GAP_MS / 1000:g} second pause after each call. Each call is also a chapter in the MP3.",
+             ""]
+    lines += [f"{k}: {v}" for k, v in meta]
+    lines += ["", "Offset    Date/time            Talkgroup / radio", "-" * 72]
+    for e in index:
+        lines.append(f"{_clock(e['offset_ms'])}  {e['timestamp_local']}  {e['talkgroup_name']} ({e['talkgroup_id']})"
+                     f" · {_radio_label(e)}")
+        if e.get("transcript"):
+            lines.append(f"          \"{e['transcript']}\"")
+    if missing:
+        lines += ["", "Left out (no playable audio), transmission IDs: " + ", ".join(missing)]
+    zf.writestr(f"{folder}call-index.txt", "\n".join(lines) + "\n")
+
+
+def add_combined(zf: zipfile.ZipFile, rows: list[dict], title: str, meta: list[tuple[str, str]], folder: str,
+                 work_base: Path, required: bool) -> int:
+    """Build the combined MP3 and its index into ``zf``. Returns the number of calls included."""
+    mp3 = work_base.with_name(work_base.name + ".combined.mp3")
+    try:
+        index, missing = write_combined_mp3(rows, title, mp3)
+    except NoAudioError:
+        if required:
+            raise
+        zf.writestr(f"{folder}NO_AUDIO.txt", "No combined MP3: none of the matching transmissions have playable audio.\n")
+        return 0
+    try:
+        name = "radio-traffic.mp3"
+        zf.write(mp3, f"{folder}{name}", compress_type=zipfile.ZIP_STORED)
+        write_combined_index(zf, folder, name, index, missing, title, meta)
+    finally:
+        mp3.unlink(missing_ok=True)
+    return len(index)
+
+
+COMBINED_README = (
+    "radio-traffic.mp3 is every matching call joined into one recording, oldest first, the way it was heard on "
+    "the radio, with a short pause after each call. Calls that overlapped in time are played one after the other. "
+    "Each call is a chapter in the MP3 (players that support chapters can jump between them). call-index.txt and "
+    "call-index.csv list where each call starts in the MP3, with its real date/time, talkgroup, radio and "
+    "transcript. The MP3 is re-encoded; the original recordings are unchanged.\n"
+)
+
+
+def _write_output(kind: str, rows: list[dict], meta: list[tuple[str, str]], title: str, app_name: str,
+                  base: str) -> Path:
+    d = config.exports_dir
+    if kind == "pdf":
+        out = d / f"{base}.pdf"
+        write_pdf(rows, meta, title, app_name, out)
+        return out
+    if kind == "xlsx":
+        out = d / f"{base}.xlsx"
+        write_xlsx(rows, meta, title, out)
+        return out
+    out = d / f"{base}.zip"
+    try:
+        with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+            if kind == "combined_mp3":
+                add_combined(zf, rows, title, meta, "", d / base, required=True)
+                zf.writestr("README.txt", COMBINED_README)
+                return out
+            readme = (
+                "Audio files in audio/ are byte-identical copies of the original recordings received from "
+                "SDRTrunk (stored without recompression). manifest.csv/json map each file to its metadata.\n"
+            )
+            if kind == "bundle":
+                pdf_tmp = d / f"{base}.tmp.pdf"
+                xlsx_tmp = d / f"{base}.tmp.xlsx"
+                try:
+                    write_pdf(rows, meta, title, app_name, pdf_tmp)
+                    write_xlsx(rows, meta, title, xlsx_tmp)
+                    zf.write(pdf_tmp, "report.pdf")
+                    zf.write(xlsx_tmp, "report.xlsx")
+                finally:
+                    pdf_tmp.unlink(missing_ok=True)
+                    xlsx_tmp.unlink(missing_ok=True)
+                add_combined(zf, rows, title, meta, "combined/", d / base, required=False)
+                readme += "\ncombined/: " + COMBINED_README
+            write_audio_zip(zf, rows)
+            zf.writestr("README.txt", readme)
+    except BaseException:
+        out.unlink(missing_ok=True)
+        raise
+    return out
+
+
 def run_job(job_id: int, allowed: set[int] | None) -> None:
     with session_scope() as db:
         job = db.get(ExportJob, job_id)
@@ -334,31 +584,7 @@ def run_job(job_id: int, allowed: set[int] | None) -> None:
         meta = describe_filters(f, tz)
         config.exports_dir.mkdir(parents=True, exist_ok=True)
         stamp = utcnow().strftime("%Y%m%d-%H%M%S")
-        base = f"open-p25-export-{job_id}-{stamp}"
-        if kind == "pdf":
-            out = config.exports_dir / f"{base}.pdf"
-            write_pdf(rows, meta, title, app_name, out)
-        elif kind == "xlsx":
-            out = config.exports_dir / f"{base}.xlsx"
-            write_xlsx(rows, meta, title, out)
-        else:
-            out = config.exports_dir / f"{base}.zip"
-            with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
-                if kind == "bundle":
-                    pdf_tmp = config.exports_dir / f"{base}.tmp.pdf"
-                    xlsx_tmp = config.exports_dir / f"{base}.tmp.xlsx"
-                    write_pdf(rows, meta, title, app_name, pdf_tmp)
-                    write_xlsx(rows, meta, title, xlsx_tmp)
-                    zf.write(pdf_tmp, "report.pdf")
-                    zf.write(xlsx_tmp, "report.xlsx")
-                    pdf_tmp.unlink(missing_ok=True)
-                    xlsx_tmp.unlink(missing_ok=True)
-                write_audio_zip(zf, rows)
-                zf.writestr(
-                    "README.txt",
-                    "Audio files in audio/ are byte-identical copies of the original recordings received from "
-                    "SDRTrunk (stored without recompression). manifest.csv/json map each file to its metadata.\n",
-                )
+        out = _write_output(kind, rows, meta, title, app_name, f"open-p25-export-{job_id}-{stamp}")
         with session_scope() as db:
             job = db.get(ExportJob, job_id)
             job.status = "done"

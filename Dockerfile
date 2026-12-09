@@ -8,7 +8,7 @@ RUN npm run build
 
 # ---- runtime --------------------------------------------------------------
 FROM python:3.13-slim
-ARG APP_VERSION=0.2.0
+ARG APP_VERSION=0.3.0
 LABEL org.opencontainers.image.title="Open-P25" \
       org.opencontainers.image.description="Self-hosted SDRTrunk scanner, recall and transcription platform" \
       org.opencontainers.image.version="${APP_VERSION}" \

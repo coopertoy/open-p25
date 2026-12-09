@@ -30,6 +30,9 @@ class SearchIn(BaseModel):
     limit: int = Field(50, ge=1, le=200)
     offset: int = Field(0, ge=0, le=10_000_000)
     order: str = Field("desc", pattern="^(asc|desc)$")
+    # keyset cursor: only return transmissions after this one in the requested order (continuous playback)
+    after_id: int | None = Field(None, ge=1)
+    count: bool = True
 
 
 def _filters(d: dict[str, Any]) -> search.Filters:
@@ -43,7 +46,14 @@ def _filters(d: dict[str, Any]) -> search.Filters:
 def recall_search(body: SearchIn, user: RecallUser, db: DB) -> dict:
     f = _filters(body.filters)
     allowed = allowed_talkgroup_ids(db, user)
-    rows, total = search.run(db, f, allowed, limit=body.limit, offset=body.offset, order=body.order)
+    after = None
+    if body.after_id is not None:
+        anchor = db.get(Transmission, body.after_id)
+        if anchor is None:
+            raise HTTPException(404, "Transmission not found")
+        after = (anchor.started_at, anchor.id)
+    rows, total = search.run(db, f, allowed, limit=body.limit, offset=body.offset, order=body.order,
+                             count=body.count, after=after)
     groups, paging = search.related(db, [r.id for r in rows])
     return {
         "total": total,
@@ -165,7 +175,7 @@ def group_dict(g: TrafficGroup, count: int | None = None) -> dict:
 
 # ------------------------------------------------------------------ exports
 class ExportIn(BaseModel):
-    kind: str = Field(pattern="^(pdf|xlsx|audio|bundle)$")
+    kind: str = Field(pattern="^(pdf|xlsx|audio|combined_mp3|bundle)$")
     filters: dict[str, Any] = Field(default_factory=dict)
     title: str | None = Field(None, max_length=150)
 

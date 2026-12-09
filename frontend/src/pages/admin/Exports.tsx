@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { get } from "../../api";
 import { fmtBytes, fmtTime } from "../../format";
 import { Panel } from "../../components/ui";
+import { exportKindLabel } from "../Recall";
 
 export default function Exports() {
   const [items, setItems] = useState<any[]>([]);
@@ -20,7 +21,7 @@ export default function Exports() {
           <thead><tr><th>Requested</th><th>By</th><th>Format</th><th>Filters</th><th>Status</th><th className="right">Rows</th><th className="right">Size</th><th></th></tr></thead>
           <tbody>{items.map((j) => (
             <tr key={j.id}>
-              <td className="nowrap">{fmtTime(j.created_at)}</td><td>{j.requested_by}</td><td>{j.kind.toUpperCase()}</td>
+              <td className="nowrap">{fmtTime(j.created_at)}</td><td>{j.requested_by}</td><td>{exportKindLabel(j.kind)}</td>
               <td className="small mono">{Object.entries(j.filters).map(([k, v]) => `${k}=${Array.isArray(v) ? v.length + " items" : v}`).join("; ")}</td>
               <td>{j.status === "failed" ? <span className="err">{j.error}</span> : j.status}</td>
               <td className="right">{j.row_count ?? "—"}</td><td className="right">{fmtBytes(j.size_bytes)}</td>
