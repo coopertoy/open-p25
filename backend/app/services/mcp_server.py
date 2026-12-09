@@ -419,7 +419,9 @@ def create_export(kind: str, title: str | None = None, transcript_query: str | N
                   paging_only: bool = False, group_id: int | None = None, case_number: str | None = None,
                   transmission_ids: list[int] | None = None) -> dict[str, Any]:
     """Start an export. kind: pdf (incident log), xlsx (full dataset), audio (ZIP of original recordings +
-    manifest) or bundle (PDF + Excel + audio ZIP). Poll get_export_status for the result."""
+    manifest), combined_mp3 (ZIP with every call joined into one MP3, oldest first, with chapter markers and a
+    call index giving each call's offset) or bundle (PDF + Excel + original audio + combined MP3). Poll
+    get_export_status for the result."""
     ctx = current_token.get()
     f = _filters(q=transcript_query, start=start, end=end, talkgroup_ids=talkgroup_ids, radio=radio,
                  paging=paging_only, group_id=group_id, case_number=case_number, transmission_ids=transmission_ids)
